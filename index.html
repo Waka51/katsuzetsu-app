@@ -413,7 +413,7 @@
 
           <div class="px-card-flat check-panel hidden" id="check-panel">
             <p class="cp-t font-pixel">マイクの確認中…</p>
-            <p style="font-size:.9rem; margin-top:4px">「あー」と声を出してね。声の大きさが確認できたら、マイクを一度手放してから音声認識をはじめるよ。</p>
+            <p style="font-size:.9rem; margin-top:4px">「あー」と声を出してね。声がマイクに届いているか確認しているよ。確認が終わったら、もう一度マイクボタンをタップしてね。</p>
             <div class="hp-track sm" style="margin-top:8px"><div class="hp-fill" id="check-meter"></div><div class="hp-segs"></div></div>
             <p style="text-align:center; font-size:.72rem; color:var(--dim); margin-top:4px" id="check-note">声を出すとメーターが動くよ</p>
           </div>
@@ -779,10 +779,16 @@ document.getElementById("motion-toggle").addEventListener("click", function(){
 });
 
 /* ================================================================
-   音声エンジン（Muse版 useSpeech.ts の移植：直列化キャプチャ）
-   Phase A: getUserMediaで声レベル確認 → トラック解放
-   Phase B: SpeechRecognition単独開始（同一インスタンス再開）
-   audiostart後3秒soundstart無し → 声モードへ切替＋判定保存
+   音声エンジン：タップ直結開始（2026-12-09 実機証拠に基づく修正）
+   - マイクボタンのタップハンドラ内で await を挟まず同期的に
+     SpeechRecognition を生成・start() する（ジェスチャー直結）。
+     iOS Safari はジェスチャー外で開始した認識に音が届かないことがあるため、
+     getUserMedia の声レベル確認は認識開始の前提にしない。
+   - soundstart が3秒来なければ、その時点で初めて getUserMedia で
+     声レベルを確認し、マイク到達／認識未到達を切り分ける。
+     確認後はトラックを解放し、再タップ（新しいジェスチャー）で
+     直結再開するよう案内する。
+   - 判定保存は「タップ直結でも soundstart が来なかった場合」のみ。
    ================================================================ */
 function isStandalone(){
   if (window.navigator && window.navigator.standalone === true) return true;
@@ -808,7 +814,7 @@ function createEngine(){
     onState: null, onLevel: null, onHeard: null
   };
   function freshDiag(){
-    return { micPermission:"unknown", voiceLevelOk:null, audioStart:false, soundStart:false, speechStart:false, resultCount:0, lastError:null };
+    return { micPermission:"unknown", voiceLevelOk:null, audioStart:false, soundStart:false, speechStart:false, resultCount:0, lastError:null, startMethod:"―" };
   }
   var recog = null, wantActive = false, errorCount = 0;
   var recogStartAt = 0, audioStartAt = null, speechStartAt = null;
@@ -816,6 +822,8 @@ function createEngine(){
   var stream = null, audioCtx = null, rafId = null;
   var aboveSince = null, lastAboveAt = 0, sustainedMs = 0;
   var heardBase = 0, lastFullMorae = [];
+  var committedMorae = [], committedText = "";
+  var awaitingRetap = false, diagnosing = false;
 
   function emit(){ if (E.onState) E.onState(); }
   function patchDiag(p){ for (var k in p) E.diagnostics[k] = p[k]; emit(); }
@@ -894,7 +902,7 @@ function createEngine(){
   }
   function fallbackToVoice(reason){
     stopRecognition();
-    saveVerdict(true);
+    /* 判定保存は diagnoseNoSound（タップ直結でも soundstart 無し）のみで行う。ここでは保存しない */
     E.recognitionUnavailable = true;
     E.notice = reason === "no-sound"
       ? "この環境では音声認識に声が届いていません。声で進むモードで練習できます。声を出すと文字が進むよ。"
@@ -904,24 +912,93 @@ function createEngine(){
     emit();
     startVoice();
   }
+  function waitForVoiceCheck(timeoutMs){
+    var limit = timeoutMs || PHASE_A_TIMEOUT_MS;
+    return new Promise(function(resolve){
+      var startedAt = Date.now();
+      (function poll(){
+        if (!wantActive && !diagnosing){ resolve(false); return; }
+        if (sustainedMs >= PHASE_A_VOICE_MS){ resolve(true); return; }
+        if (Date.now() - startedAt >= limit){ resolve(true); return; }
+        setTimeout(poll, 120);
+      })();
+    });
+  }
+  function sleep(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
+  /* soundstart が来なかったときだけ呼ばれる事後診断：
+     ここで初めて getUserMedia で声レベルを確認し、切り分ける。
+     確認後はトラックを解放し、再タップでの直結再開を案内する。 */
+  function diagnoseNoSound(){
+    if (diagnosing) return;
+    diagnosing = true;
+    /* 判定保存：タップ直結でも soundstart が来なかった場合のみ（仕様4） */
+    saveVerdict(true);
+    E.recognitionUnavailable = true;
+    stopRecognition();
+    E.phase = "checking"; E.active = true;
+    E.notice = "音声認識に声が届かなかったよ。マイクに声が届いているか確認するね。「あー」と声を出してね。";
+    emit();
+    ensureMonitor().then(function(res){
+      if (res === "denied"){
+        patchDiag({ micPermission:"denied", voiceLevelOk:null });
+        finishDiagnose("denied");
+        return;
+      }
+      if (res === "unavailable"){
+        patchDiag({ micPermission:"unavailable", voiceLevelOk:null });
+        finishDiagnose("unavailable");
+        return;
+      }
+      patchDiag({ micPermission:"granted" });
+      waitForVoiceCheck(8000).then(function(){
+        var ok = sustainedMs >= PHASE_A_VOICE_MS;
+        patchDiag({ voiceLevelOk: ok });
+        finishDiagnose(ok ? "voice-ok" : "voice-ng");
+      });
+    });
+  }
+  function finishDiagnose(kind){
+    stopMonitor();
+    diagnosing = false;
+    awaitingRetap = true;
+    wantActive = false;
+    E.active = false;
+    E.phase = "needs-retap";
+    setMode("tap");
+    if (kind === "voice-ok"){
+      E.notice = "確認できたよ：声はマイクに届いているけど、音声認識には届いていなかったよ。もう一度マイクボタンをタップしてね。新しいタップで、タップ直結のまま認識を再開するよ。声で進むモードでも練習できるよ。";
+    } else if (kind === "denied"){
+      E.notice = "マイクの許可が取れなかったよ。ブラウザの設定でマイクを許可してから、もう一度マイクボタンをタップしてね。タップ直結で認識を再開するよ。";
+    } else if (kind === "unavailable"){
+      E.notice = "この環境ではマイクの確認ができなかったよ。もう一度マイクボタンをタップしてね。タップ直結で認識を再開するよ。";
+    } else {
+      E.notice = "マイクにも声が届いていなかったみたいだよ。マイクに近づいて、もう一度マイクボタンをタップしてね。タップ直結で認識を再開するよ。";
+    }
+    emit();
+  }
   function startRecognition(){
     var Ctor = getRecognitionCtor();
     if (!Ctor){ E.recognitionUnavailable = true; emit(); startVoice(); return; }
     var r = new Ctor();
     recog = r;
-    r.lang = "ja-JP"; r.interimResults = true; r.continuous = true;
+    r.lang = "ja-JP"; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
     recogStartAt = Date.now(); audioStartAt = null; speechStartAt = null;
     gotSound = false; gotResult = false; heardBase = 0; lastFullMorae = [];
+    committedMorae = []; committedText = "";
+    E.diagnostics.startMethod = "タップ直結";
     r.onaudiostart = function(){
       if (audioStartAt === null) audioStartAt = Date.now();
-      patchDiag({ audioStart:true });
+      patchDiag({ audioStart:true, micPermission:"granted" });
     };
     r.onsoundstart = function(){ gotSound = true; patchDiag({ soundStart:true }); };
     r.onspeechstart = function(){
       if (speechStartAt === null) speechStartAt = Date.now();
-      patchDiag({ speechStart:true });
+      gotSound = true;
+      patchDiag({ speechStart:true, soundStart:true });
     };
     r.onresult = function(ev){
+      /* interim / final どちらでもマッチングする。iOSは final のみ来る場合があるため、
+         isFinal を問わず全結果を集約して即座に onHeard へ渡す */
       gotSound = true; gotResult = true; errorCount = 0;
       E.diagnostics.resultCount += 1;
       var text = "";
@@ -931,8 +1008,8 @@ function createEngine(){
       }
       var full = transcriptToMorae(text);
       lastFullMorae = full;
-      E.heardText = text;
-      E.heardMorae = full.slice(heardBase);
+      E.heardText = committedText + text;
+      E.heardMorae = committedMorae.concat(full);
       emit();
       if (E.onHeard) E.onHeard();
     };
@@ -945,12 +1022,15 @@ function createEngine(){
       if (errorCount >= 3) fallbackToVoice("error");
     };
     r.onend = function(){
-      /* iOS Safariはcontinuousを無視して発話ごとに終了する。200ms後に同一インスタンスを再開し、進捗は保持する */
-      if (wantActive && recog === r){
+      /* iOSは continuous=false で発話ごとに終了する。進捗（committed）を保持して同一インスタンスを再開 */
+      if (wantActive && recog === r && !diagnosing){
+        committedMorae = committedMorae.concat(lastFullMorae);
+        committedText = E.heardText || committedText;
+        lastFullMorae = [];
         if (restartTimer !== null) clearTimeout(restartTimer);
         restartTimer = setTimeout(function(){
           restartTimer = null;
-          if (!wantActive || recog !== r) return;
+          if (!wantActive || recog !== r || diagnosing) return;
           try { r.start(); } catch(e){}
         }, 200);
       }
@@ -959,56 +1039,22 @@ function createEngine(){
     catch(e){ fallbackToVoice("error"); return; }
     setMode("recognition"); E.phase = "recognition"; E.active = true; emit();
     deadTimer = setInterval(function(){
-      if (!wantActive || recog !== r || E.mode !== "recognition" || gotResult) return;
+      if (!wantActive || recog !== r || E.mode !== "recognition" || gotResult || diagnosing) return;
       var now = Date.now();
-      if (audioStartAt !== null && !gotSound && now - audioStartAt >= SOUNDSTART_DEADLINE_MS){ fallbackToVoice("no-sound"); return; }
-      if (audioStartAt === null && now - recogStartAt >= NO_SIGNAL_DEADLINE_MS){ fallbackToVoice("dead"); return; }
-      if (speechStartAt !== null && now - speechStartAt >= RESULT_AFTER_SPEECH_MS){ fallbackToVoice("dead"); }
+      if (!gotSound && now - recogStartAt >= SOUNDSTART_DEADLINE_MS){ diagnoseNoSound(); return; }
+      if (speechStartAt !== null && now - speechStartAt >= RESULT_AFTER_SPEECH_MS){ diagnoseNoSound(); }
     }, 250);
   }
-  function waitForVoiceCheck(){
-    return new Promise(function(resolve){
-      var startedAt = Date.now();
-      (function poll(){
-        if (!wantActive){ resolve(false); return; }
-        if (sustainedMs >= PHASE_A_VOICE_MS){ resolve(true); return; }
-        if (Date.now() - startedAt >= PHASE_A_TIMEOUT_MS){ resolve(true); return; }
-        setTimeout(poll, 120);
-      })();
-    });
-  }
-  function sleep(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
-  function runProbe(){
-    E.phase = "checking"; E.active = true; emit();
-    ensureMonitor().then(function(res){
-      if (!wantActive) return;
-      if (res === "denied"){
-        patchDiag({ micPermission:"denied" });
-        setMode("tap"); E.phase = "tap"; E.active = false;
-        E.notice = "マイクの許可が得られませんでした。設定でマイクを許可するか、「タップで次へ」で練習してね。";
-        emit(); return;
-      }
-      if (res === "unavailable"){
-        patchDiag({ micPermission:"unavailable", voiceLevelOk:null });
-        startRecognition(); return;
-      }
-      patchDiag({ micPermission:"granted" });
-      waitForVoiceCheck().then(function(heard){
-        if (!heard || !wantActive) return;
-        patchDiag({ voiceLevelOk: sustainedMs >= PHASE_A_VOICE_MS });
-        /* 認識開始前にマイクを完全に手放す（取り合い防止） */
-        stopMonitor();
-        sleep(RELEASE_SETTLE_MS).then(function(){
-          if (!wantActive) return;
-          startRecognition();
-        });
-      });
-    });
-  }
+  /* 旧・直列化プローブの互換名：今はタップ直結開始そのもの */
+  function runProbe(){ startRecognition(); }
   E.start = function(){
+    /* 重要：この関数はマイクボタンのタップハンドラから同期的に呼ばれる。
+       認識開始までの間に await / Promise / getUserMedia を挟まないこと。
+       ここから startRecognition() までの経路はすべて同期でなければならない。 */
     E.notice = null;
     E.diagnostics = freshDiag();
     errorCount = 0;
+    diagnosing = false;
     wantActive = true;
     if (isStandalone()){
       E.notice = "ホーム画面に追加したアプリ表示では、音声認識が動かないことがあるよ💦 認識を使いたいときはSafariのタブで開いてね。今回は「声で進むモード」で練習しよう。";
@@ -1017,30 +1063,38 @@ function createEngine(){
       return;
     }
     if (!getRecognitionCtor()){ E.recognitionUnavailable = true; emit(); startVoice(); return; }
-    if (loadVerdict()){
+    if (loadVerdict() && !awaitingRetap){
       E.recognitionUnavailable = true;
       E.notice = "前回の確認で、この環境では音声認識に声が届かなかったので、声で進むモードで始めるよ。環境が変わったら「音声認識をもう一度試す」で再確認できるよ。";
       emit();
       startVoice();
       return;
     }
-    runProbe();
+    awaitingRetap = false;
+    /* タップ直結：同期的に生成・start() する */
+    startRecognition();
   };
   E.stop = function(){
     wantActive = false;
+    diagnosing = false;
     stopRecognition();
     stopMonitor();
     E.active = false; E.phase = "idle"; emit();
   };
   E.restartListening = function(){
-    heardBase = lastFullMorae.length;
+    heardBase = 0;
+    committedMorae = []; committedText = ""; lastFullMorae = [];
     E.heardText = ""; E.heardMorae = [];
     errorCount = 0; emit();
   };
   E.switchToVoice = function(){
     E.notice = null;
     wantActive = true;
+    diagnosing = false;
+    awaitingRetap = false;
     stopRecognition();
+    stopMonitor();
+    committedMorae = []; committedText = ""; lastFullMorae = [];
     E.heardText = ""; E.heardMorae = [];
     emit();
     startVoice();
@@ -1050,18 +1104,21 @@ function createEngine(){
     setMode("tap"); E.phase = "tap"; E.notice = null; emit();
   };
   E.retryRecognition = function(){
+    /* このリンクのタップも新しいジェスチャー：同期的に直結再プローブする */
     saveVerdict(false);
     E.recognitionUnavailable = false;
     E.notice = null;
     E.diagnostics = freshDiag();
     errorCount = 0;
+    diagnosing = false;
+    awaitingRetap = false;
     stopRecognition();
     stopMonitor();
+    committedMorae = []; committedText = ""; lastFullMorae = [];
     E.heardText = ""; E.heardMorae = [];
     wantActive = true;
-    emit();
     if (!getRecognitionCtor()){ E.recognitionUnavailable = true; emit(); startVoice(); return; }
-    runProbe();
+    startRecognition();
   };
   return E;
 }
@@ -1473,6 +1530,7 @@ function renderEngineUI(){
   if (!E) return;
   var badge = $("engine-badge");
   badge.textContent = E.phase === "checking" ? "マイク確認中"
+    : E.phase === "needs-retap" ? "再タップ待ち（タップ直結で再開）"
     : E.mode === "recognition" ? "音声認識モード"
     : E.mode === "voice" ? (E.recognitionUnavailable ? "声で進むモード（この環境では音声認識が使えません）" : "声で進むモード")
     : "タップモード";
@@ -1480,7 +1538,7 @@ function renderEngineUI(){
   $("check-panel").classList.toggle("hidden", E.phase !== "checking");
   /* 診断表示 */
   var d = E.diagnostics;
-  var showDiag = E.phase === "checking" || E.mode !== "tap" || E.recognitionUnavailable || d.micPermission !== "unknown" || d.lastError !== null;
+  var showDiag = E.phase === "checking" || E.phase === "needs-retap" || E.mode !== "tap" || E.recognitionUnavailable || d.micPermission !== "unknown" || d.lastError !== null || (d.startMethod && d.startMethod !== "―");
   var diag = $("diag-line");
   diag.classList.toggle("hidden", !showDiag);
   if (showDiag){
@@ -1490,6 +1548,7 @@ function renderEngineUI(){
       + " ・ soundstart " + (d.soundStart ? "○" : "×")
       + " ・ speechstart " + (d.speechStart ? "○" : "×")
       + " ・ 認識結果 " + d.resultCount + "件"
+      + " ・ 開始方法: " + (d.startMethod || "―")
       + (d.lastError ? " ・ エラー：" + d.lastError : "");
   }
   /* 声モードUI */
@@ -1512,9 +1571,9 @@ function renderEngineUI(){
   else { mb.textContent = "🎤 マイクをはじめる"; mb.classList.add("accent"); }
   $("btn-back1").disabled = App.progress === 0;
   /* モード切替リンク */
-  $("link-to-voice").classList.toggle("hidden", E.mode !== "recognition");
+  $("link-to-voice").classList.toggle("hidden", !(E.mode === "recognition" || E.phase === "needs-retap"));
   $("link-retry-recog").classList.toggle("hidden", !(E.recognitionUnavailable && E.mode !== "recognition"));
-  $("link-to-tap").classList.toggle("hidden", E.mode === "tap");
+  $("link-to-tap").classList.toggle("hidden", E.mode === "tap" && E.phase !== "needs-retap");
   renderMeters();
   updateMascotState();
 }
