@@ -66,6 +66,7 @@
           <p class="font-pixel" style="font-size:.85rem; color:var(--teal-deep)">🎙️ 音声認識のテスト方法</p>
           <p style="font-size:.88rem; margin-top:4px">認識は「1ページにつき1回」が合言葉だよ。マイクを押して言い終わると、進み具合を保存してページが自動で開き直り、続きから再開できるよ（iPhoneでは、同じページで認識を再開すると声が届かなくなるためだよ）。先に声で進むモードを使うと、そのあとは認識のテストにならないので気をつけてね。iPhoneの音声入力の言語が日本語になっているかも確認してね（設定 → 一般 → キーボード → 音声入力）。</p>
           <p style="font-size:.88rem; margin-top:6px">認識が使えないときは、練習画面の「音声入力モード」も試してみてね。入力欄をタップして、キーボードのマイクボタンを押して話すと、入力された文字に合わせて進むよ。キーボードの音声入力（OSの機能）を使うので、このモードはマイクの許可がいらないよ。</p>
+          <p style="font-size:.88rem; margin-top:6px">3分メニューでは、ウォームアップで声の処理を使ったあと、次の練習の前にページが自動で開き直るよ（先に声の処理を使うと、そのページでは認識に声が届かなくなるためだよ）。練習画面でマイクを押したら、間をあけずにすぐ話し始めてね。</p>
         </div>
 
         <button type="button" class="px-btn teal menu-btn" id="menu-mictest">
@@ -211,6 +212,8 @@
             <span class="rb-t font-pixel">認識結果</span>
             <div class="rb-b" id="recog-text">（まだ聞き取っていません）</div>
           </div>
+
+          <div class="notice-box px-card-flat hidden" id="speak-now" style="background:var(--current-bg); font-weight:900; text-align:center; font-size:1.05rem"></div>
 
           <div class="notice-box px-card-flat hidden" id="notice-box"></div>
 
