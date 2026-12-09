@@ -314,7 +314,7 @@ function todayKey(d){
    変わったら旧判定は無効化し、まず認識を試せる状態で開始する
    （旧判定が残っていると、開き直しても最初から声モードになってしまい
    クリーンな認識テストができないため）。 */
-var APP_VERSION = "2026-12-09-v7";
+var APP_VERSION = "2026-12-09-v8";
 function loadVerdict(){
   try {
     var raw = localStorage.getItem(LS_VERDICT);
@@ -333,100 +333,6 @@ function saveVerdict(unusable){
     if (unusable) localStorage.setItem(LS_VERDICT, JSON.stringify({ version: APP_VERSION, verdict: "unusable" }));
     else localStorage.removeItem(LS_VERDICT);
   } catch(e){}
-}
-
-/* ============ 録音（IndexedDB：端末内のみ） ============ */
-var IDB_NAME = "katsuzetsu-recordings-db", IDB_STORE = "recordings";
-function idbOpen(){
-  return new Promise(function(resolve, reject){
-    if (!window.indexedDB){ reject(new Error("no idb")); return; }
-    var req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = function(){
-      var db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE, { keyPath:"id", autoIncrement:true });
-    };
-    req.onsuccess = function(){ resolve(req.result); };
-    req.onerror = function(){ reject(req.error); };
-  });
-}
-function idbAdd(rec){
-  return idbOpen().then(function(db){
-    return new Promise(function(resolve, reject){
-      var tx = db.transaction(IDB_STORE, "readwrite");
-      var req = tx.objectStore(IDB_STORE).add(rec);
-      req.onsuccess = function(){ resolve(req.result); };
-      req.onerror = function(){ reject(req.error); };
-    });
-  });
-}
-function idbAll(){
-  return idbOpen().then(function(db){
-    return new Promise(function(resolve, reject){
-      var req = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE).getAll();
-      req.onsuccess = function(){ resolve(req.result || []); };
-      req.onerror = function(){ reject(req.error); };
-    });
-  }).catch(function(){ return []; });
-}
-function idbDelete(id){
-  return idbOpen().then(function(db){
-    return new Promise(function(resolve, reject){
-      var tx = db.transaction(IDB_STORE, "readwrite");
-      tx.objectStore(IDB_STORE).delete(id);
-      tx.oncomplete = function(){ resolve(); };
-      tx.onerror = function(){ reject(tx.error); };
-    });
-  }).catch(function(){});
-}
-
-/* ================================================================
-   録音の再生：Web Audio API 経由（AudioContext + decodeAudioData +
-   BufferSource）。audio 要素（HTMLAudioElement）は使わない。
-   iOS Safari では HTMLAudioElement の再生が OS のオーディオ
-   セッションを占有し、SpeechRecognition のマイク入力と競合して
-   「audiostart は出るのに結果が来ない」状態になるため。
-   AudioContext は再生ボタンが押されたときにだけ遅延生成する
-   （認識を試すセッションでは、認識開始前に生成しない）。
-   ================================================================ */
-var playbackCtx = null, playbackSource = null, playbackBtn = null;
-function stopPlayback(){
-  if (playbackSource){ try { playbackSource.stop(); } catch(e){} playbackSource = null; }
-  if (playbackBtn){ playbackBtn.textContent = "▶ 再生する"; playbackBtn = null; }
-}
-function playWithWebAudio(arrayBuffer, btn){
-  if (playbackBtn === btn && playbackSource){ stopPlayback(); return; }
-  stopPlayback();
-  var AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC || !arrayBuffer) return;
-  if (!playbackCtx) playbackCtx = new AC();
-  if (playbackCtx.state === "suspended"){ try { playbackCtx.resume(); } catch(e){} }
-  /* decodeAudioData は渡したバッファを detach するのでコピーを渡す */
-  playbackCtx.decodeAudioData(arrayBuffer.slice(0)).then(function(audioBuf){
-    var src = playbackCtx.createBufferSource();
-    src.buffer = audioBuf;
-    src.connect(playbackCtx.destination);
-    src.onended = function(){
-      if (playbackSource === src){
-        playbackSource = null;
-        if (playbackBtn === btn){ btn.textContent = "▶ 再生する"; playbackBtn = null; }
-      }
-    };
-    playbackSource = src; playbackBtn = btn;
-    btn.textContent = "⏹ とめる";
-    src.start(0);
-  }).catch(function(){
-    if (playbackBtn === btn) playbackBtn = null;
-    btn.textContent = "▶ 再生する";
-  });
-}
-function blobToArrayBuffer(blob){
-  if (blob.arrayBuffer) return blob.arrayBuffer();
-  return new Promise(function(resolve, reject){
-    var fr = new FileReader();
-    fr.onload = function(){ resolve(fr.result); };
-    fr.onerror = function(){ reject(fr.error); };
-    fr.readAsArrayBuffer(blob);
-  });
 }
 
 /* ============ うごき ON/OFF（保存対応） ============ */
@@ -491,7 +397,7 @@ function createEngine(){
     level: 0, voiceOn: false, notice: null,
     recognitionUnavailable: false,
     diagnostics: freshDiag(),
-    onState: null, onLevel: null, onHeard: null
+    onState: null, onLevel: null, onHeard: null, onSessionEnd: null
   };
   function freshDiag(){
     return { micPermission:"unknown", voiceLevelOk:null, audioStart:false, soundStart:false, speechStart:false, resultCount:0, lastError:null, startMethod:"―", interim: IS_IOS ? "off" : "on", lastEvent:"―" };
@@ -605,20 +511,12 @@ function createEngine(){
      ページを再読み込みしてから行うよう案内し、再読み込みボタンを出す。 */
   function handleRecognitionFailure(){
     if (diagnosing || !wantActive) return;
+    wantActive = false;
     stopRecognition();
-    if (!noSoundRetryUsed){
-      noSoundRetryUsed = true;
-      E.notice = "音声認識が応答しなかったので、新しい認識でもう一度試しているよ…";
-      emit();
-      startRecognition(true);
-      return;
-    }
-    /* 判定保存：タップ直結の自動再試行まで失敗した場合のみ */
-    saveVerdict(true);
-    E.recognitionUnavailable = true;
-    E.notice = "音声認識に声が届かなかったよ。声で進むモードに切り替えるね。もう一度認識を試すときは、タブを閉じて開き直し、最初にマイクボタンを押して試してね（先に声で進むモードや録音の再生を使うと、音の仕組みが競合して認識が効かなくなることがあるよ）。";
+    E.active = false; E.phase = "idle";
+    E.notice = "音声認識に声が届かなかったよ。iPhoneでは認識は1回だけ届くことがあるので、ページを再読み込みするとまた使えるよ。下のボタンで再読み込みするか、声で進むモード／音声入力モードでも練習できるよ。";
     emit();
-    startVoice();
+    if (E.onSessionEnd) E.onSessionEnd({ gotSound:false, gotResult:false, failed:true });
   }
   /* 認識開始：毎回かならず新しいインスタンスを生成する（再利用しない）。
      preserve=true のときは committed の進捗を引き継ぐ（自動再開・再試行用）。
@@ -688,22 +586,18 @@ function createEngine(){
       emit();
       if (!wantActive || recog !== r || diagnosing) return;
       recog = null;
-      /* iOSは continuous=false で発話ごとに終了する。進捗（committed）を保持する */
+      /* iOS Safari では認識セッション終了後に同一ページ内で再開しても
+         音が届かない（オーディオセッションが解放されない）ため、
+         同一ページ内での自動再開は行わない。進捗はアプリ側が保存し、
+         ページ再読み込みで続きから復帰する（onSessionEnd）。 */
       committedMorae = committedMorae.concat(lastFullMorae);
       committedText = E.heardText || committedText;
       lastFullMorae = [];
-      if (!gotSound){
-        /* soundstart 無しで終わった → 自動再試行（1回だけ）または声モードへ */
-        handleRecognitionFailure();
-        return;
-      }
-      if (restartTimer !== null) clearTimeout(restartTimer);
-      restartTimer = setTimeout(function(){
-        restartTimer = null;
-        if (!wantActive || diagnosing) return;
-        /* 再開も新しいインスタンスで行う */
-        startRecognition(true);
-      }, 200);
+      var endedGotSound = gotSound, endedGotResult = gotResult;
+      wantActive = false;
+      E.active = false; E.phase = "idle";
+      emit();
+      if (E.onSessionEnd) E.onSessionEnd({ gotSound: endedGotSound, gotResult: endedGotResult, failed: !endedGotSound });
     };
     try { r.start(); }
     catch(e){ fallbackToVoice("error"); return; }
@@ -846,10 +740,91 @@ var App = {
   guideIndex: 0, base: 0, completed: false, lastVowel: null,
   voicePace: "normal", lastVoiceAdvance: 0, verdictPending: false,
   timers: [],
-  /* recorder */
-  take: null, isRecording: false, recError: null, recSaved: false,
-  mediaRecorder: null, recChunks: [], recStream: null
+  /* resume（再読み込み復帰） */
+  usedRecognition: false, lastStageUsedRecognition: false,
+  progressAtMicStart: 0, sessionEndedPending: false, restoreState: null
 };
+/* ================================================================
+   再読み込み復帰（認識モード専用）
+   iOS Safari では認識セッション終了後に同一ページ内で再開しても
+   音が届かないため、認識は「1ページ読み込みにつき1セッション」とし、
+   セッション終了時は練習状態を localStorage に保存して
+   location.reload() し、再読み込み後に同じ課題・ステップ・進捗へ
+   復帰する。声モード・音声入力・タップでは使わない。
+   復帰状態は課題完了・ホーム戻り・履歴リセットで破棄する。
+   ================================================================ */
+var LS_RESUME = "katsuzetsu-resume-v1";
+var LS_MT_RETURN = "katsuzetsu-mt-return";
+function serializeJob(job){
+  if (!job) return null;
+  if (job.warmup) return { warmup:true, mode:"vowel", title:job.title || "あいうえおロングトーン", sessionBase:job.sessionBase };
+  if (job.sourceText) return { mode:job.mode, title:job.title, sessionBase:job.sessionBase, sourceText:job.sourceText };
+  if (job.exercise){
+    var displays = job.exercise.units.map(function(u){ return u.display; });
+    var isRow = displays.length > 0 && displays.every(function(d){ return d.length === 2 && d.charAt(0) === "ら"; });
+    if (isRow) return { mode:"ra", title:job.title, sessionBase:job.sessionBase, raKana: displays.map(function(d){ return d.charAt(1); }) };
+    return { mode:"ra", title:job.title, sessionBase:job.sessionBase, drillText: job.exercise.flat.join("") };
+  }
+  return { mode:job.mode, title:job.title, sessionBase:job.sessionBase, sourceText:job.sourceText || "" };
+}
+function deserializeJob(d){
+  if (!d) return null;
+  if (d.warmup) return { mode:"vowel", title:d.title, sessionBase:d.sessionBase, warmup:true };
+  if (d.raKana) return { mode:"ra", title:d.title, sessionBase:d.sessionBase, exercise: raRowExercise(d.raKana) };
+  if (d.drillText) return { mode:"ra", title:d.title, sessionBase:d.sessionBase, exercise: drillExercise(d.drillText) };
+  return { mode:d.mode, title:d.title, sessionBase:d.sessionBase, sourceText:d.sourceText };
+}
+function saveResumeState(over){
+  if (!App.screen || !App.job) return;
+  var st = {
+    queue: App.screen.queue.map(serializeJob),
+    index: App.screen.index, fromMenu: !!App.screen.fromMenu,
+    step: App.step, progress: App.progress, base: App.progress,
+    skipped: App.skipped.slice(), weak: App.weak,
+    elapsed: App.elapsed, reloadCount: 0, ts: Date.now()
+  };
+  if (over) for (var k in over) st[k] = over[k];
+  saveJSON(LS_RESUME, st);
+}
+function loadResumeState(){
+  var st = loadJSON(LS_RESUME, null);
+  if (!st || !st.queue || !st.queue.length || typeof st.index !== "number" || st.index >= st.queue.length) return null;
+  return st;
+}
+function clearResumeState(){ try { localStorage.removeItem(LS_RESUME); } catch(e){} }
+function reloadWithResume(over){ saveResumeState(over); window.location.reload(); }
+function onRecogSessionEnd(info){
+  if (App.completed || App.done || !App.job || App.job.warmup || !App.exercise) return;
+  App.usedRecognition = true;
+  App.sessionEndedPending = true;
+  if (App.progress >= App.exercise.flat.length) return;
+  var madeProgress = App.progress > App.progressAtMicStart;
+  var prev = loadResumeState();
+  var prevCount = prev ? (prev.reloadCount || 0) : 0;
+  if (!madeProgress && prevCount >= 1){
+    /* 進捗なしの再読み込みが続く場合は自動リロードを止め、手動導線と
+       声／音声入力への切替を案内する（無限リロード防止） */
+    saveResumeState({ reloadCount: prevCount });
+    if (App.engine){
+      App.engine.notice = "認識が終わったよ。再読み込みすると続きから試せるよ。続ける場合は下の「ページを再読み込みして認識を試す」ボタンを押してね。声で進むモードや音声入力モードでも練習できるよ。";
+      renderEngineUI();
+    }
+    return;
+  }
+  reloadWithResume({ reloadCount: madeProgress ? 0 : prevCount + 1 });
+}
+function restoreResumeIfAny(){
+  var st = loadResumeState();
+  if (!st) return false;
+  var queue = st.queue.map(deserializeJob);
+  if (queue.some(function(j){ return !j; })){ clearResumeState(); return false; }
+  App.restoreState = st;
+  App.screen = { queue: queue, index: st.index, fromMenu: !!st.fromMenu };
+  setupJob();
+  showView("practice");
+  return true;
+}
+
 function stageTimer(fn, ms){ var id = setInterval(fn, ms); App.timers.push(id); return id; }
 function clearStageTimers(){ App.timers.forEach(function(id){ clearInterval(id); }); App.timers = []; }
 
@@ -898,12 +873,10 @@ function startScreen(queue, fromMenu){
 }
 function setupJob(){
   teardownStage();
-  stopPlayback();
   stopBreatheTimer();
-  stopRecordingInternal();
-  discardTake();
   App.job = App.screen.queue[App.screen.index];
   App.step = 1;
+  if (App.restoreState && App.restoreState.index === App.screen.index) App.step = App.restoreState.step || 1;
   App.done = null;
   App.tempoLevel = 0;
   App.emotion = EMOTIONS[Math.floor(Math.random() * EMOTIONS.length)];
@@ -915,7 +888,6 @@ function setupJob(){
   renderBreathing();
   if (App.job.warmup){
     $("stage-area").classList.add("hidden");
-    $("record-bar").classList.add("hidden");
     $("breathe-area").innerHTML = "";
     $("warmup-area").classList.remove("hidden");
     startWarmup();
@@ -923,16 +895,15 @@ function setupJob(){
     $("warmup-area").classList.add("hidden");
     $("warmup-area").innerHTML = "";
     $("stage-area").classList.remove("hidden");
-    $("record-bar").classList.remove("hidden");
     setupStage();
   }
 }
 function goHome(){
   teardownStage();
-  stopPlayback();
   stopBreatheTimer();
   stopWarmup();
-  stopRecordingInternal();
+  clearResumeState();
+  App.restoreState = null;
   App.screen = null; App.job = null;
   renderHome();
   showView("home");
@@ -945,6 +916,7 @@ function setupStage(){
   App.started = false; App.startTime = null; App.elapsed = 0;
   App.guideIndex = 0; App.base = 0; App.completed = false; App.lastVowel = null;
   App.lastVoiceAdvance = 0;
+  App.usedRecognition = false; App.sessionEndedPending = false; App.progressAtMicStart = 0;
   $("dict-input").value = ""; /* 入力欄は課題ごとにクリアする */
   /* 保存済みの認識不可判定があれば、マイク未使用のうちから案内と
      再試行ボタンを出す（マイク開始→停止を経ないと消せない導線にしない） */
@@ -954,6 +926,7 @@ function setupStage(){
   E.onState = renderEngineUI;
   E.onLevel = renderMeters;
   E.onHeard = onHeard;
+  E.onSessionEnd = onRecogSessionEnd;
   renderHeader();
   applyProgress(0);
   renderTarget();
@@ -984,6 +957,24 @@ function setupStage(){
       App.guideIndex = Math.min(App.guideIndex + 1, Math.max(0, App.exercise.flat.length - 1));
       renderTarget();
     }, gp);
+  }
+  /* 再読み込み復帰：保存された進捗をこのステージに反映する */
+  if (App.restoreState && App.restoreState.index === App.screen.index && !App.job.warmup){
+    var rs = App.restoreState;
+    App.skipped = (rs.skipped || []).slice();
+    App.weak = rs.weak || {};
+    App.elapsed = rs.elapsed || 0;
+    var targetProgress = rs.progress || 0;
+    if (targetProgress > 0){
+      App.started = true;
+      App.startTime = Date.now() - App.elapsed * 1000;
+      applyProgress(targetProgress);
+      if (App.progress < targetProgress) App.progress = targetProgress;
+    }
+    App.base = App.progress;
+    App.restoreState = null;
+    $("resume-banner").classList.remove("hidden");
+    renderTarget();
   }
 }
 function teardownStage(){
@@ -1295,7 +1286,7 @@ function renderEngineUI(){
   $("btn-retry-recog-big").classList.toggle("hidden", !((E.recognitionUnavailable || App.verdictPending) && E.mode !== "recognition"));
   $("link-to-tap").classList.toggle("hidden", E.mode === "tap" && E.phase !== "needs-retap");
   /* 声レベル確認（getUserMedia）を使った後は、再読み込みしてからの認識再試行が確実 */
-  $("btn-reload-page").classList.toggle("hidden", !(E.recognitionUnavailable && E.mode === "voice"));
+  $("btn-reload-page").classList.toggle("hidden", !((E.recognitionUnavailable && E.mode === "voice") || App.sessionEndedPending));
   renderMeters();
   updateMascotState();
 }
@@ -1308,7 +1299,8 @@ function saveSessionRecord(mode, label, stats){
 }
 function finishStage(stats){
   App.done = stats;
-  if (App.isRecording) stopRecording();
+  App.lastStageUsedRecognition = App.usedRecognition;
+  clearResumeState();
   saveSessionRecord(App.job.mode, stageLabel(), stats);
   renderComplete();
 }
@@ -1316,7 +1308,6 @@ function renderComplete(){
   var stats = App.done, job = App.job;
   teardownStage();
   $("stage-area").classList.add("hidden");
-  $("record-bar").classList.add("hidden");
   $("breathe-area").innerHTML = "";
   var isVowelStep1 = job.mode === "vowel" && !job.warmup && App.step === 1;
   var isVowelStep2 = job.mode === "vowel" && !job.warmup && App.step === 2;
@@ -1332,29 +1323,13 @@ function renderComplete(){
     weakHtml = '<div style="margin-top:16px"><p class="font-pixel" style="font-size:.85rem; color:var(--dim)">あと少しだった音</p><div class="chips" style="justify-content:center">'
       + stats.weakMorae.map(function(m){ return '<span class="px-chip chip-weak">' + esc(m) + "</span>"; }).join("") + "</div></div>";
   }
-  var takeHtml = "";
-  if (App.take || App.recError){
-    takeHtml = '<div class="px-card-flat take-box"><p class="font-pixel" style="font-size:.85rem; color:var(--teal-deep)">今日の声を聞いてみよう</p>';
-    if (App.recError) takeHtml += '<p style="font-size:.9rem; margin-top:4px">' + esc(App.recError) + "</p>";
-    if (App.take){
-      takeHtml += '<div style="margin-top:8px"><button type="button" class="px-btn" id="btn-play-take" style="font-size:.9rem; padding:10px 16px">▶ 再生する</button></div>';
-      if (App.recSaved){
-        takeHtml += '<p class="saved-line">✓ 保存したよ。ホームの「録音ききくらべ」でいつでも聞けるよ</p>';
-      } else {
-        takeHtml += '<div class="tb-btns"><button type="button" class="px-btn teal" id="btn-save-take" style="font-size:.9rem; padding:10px 16px">💾 保存する</button>'
-          + '<button type="button" class="px-btn" id="btn-discard-take" style="font-size:.9rem; padding:10px 16px">🗑 保存しない</button></div>'
-          + '<p class="tb-note">保存先はこの端末のブラウザ内（IndexedDB）だよ。「保存する」を押さなければ残らないよ。</p>';
-      }
-    }
-    takeHtml += "</div>";
-  }
   var html = '<div class="px-card complete-card"><div class="dither-band"></div><div class="confetti-zone">' + confetti + "</div>"
     + '<img class="joy pixelated mascot-joy" src="./mascot-joy.webp" alt="" />'
     + '<p class="stars"><span class="celebrate-star" style="color:var(--done)">★</span> <span class="celebrate-star" style="color:var(--guide); animation-delay:120ms">★</span> <span class="celebrate-star" style="color:var(--done); animation-delay:240ms">★</span></p>'
     + '<h2 class="font-pixel">クリア！おつかれさま</h2>'
     + '<p style="color:var(--dim)">' + esc(stageLabel()) + " ・ " + formatSeconds(stats.seconds)
     + (stats.skips > 0 ? " ・ とばした音 " + stats.skips + "つ（あと少しの音だね）" : " ・ とばさず全部読めたね") + "</p>"
-    + weakHtml + takeHtml;
+    + weakHtml;
   if (isFinalStage && isMenuFinal){
     html += '<div class="px-card-flat" style="margin:20px auto 0; max-width:440px; padding:12px 16px; background:var(--lav); font-weight:700">今日の3分メニューはここまで。今日はここまででOKだよ。よくがんばったね。</div>';
   }
@@ -1375,14 +1350,26 @@ function renderComplete(){
   area.classList.remove("hidden");
   area.scrollIntoView({ behavior:"smooth", block:"center" });
   var ns = $("btn-next-step");
-  if (ns) ns.addEventListener("click", function(){ goNextStep(App.step + 1); });
+  if (ns) ns.addEventListener("click", function(){
+    if (App.lastStageUsedRecognition && App.screen){
+      reloadWithResume({ step: App.step + 1, progress: 0, base: 0, skipped: [], weak: {}, elapsed: 0, reloadCount: 0 });
+    } else goNextStep(App.step + 1);
+  });
   var mn = $("btn-menu-next");
   if (mn) mn.addEventListener("click", function(){
-    App.screen.index++;
-    setupJob();
+    if (App.lastStageUsedRecognition && App.screen){
+      reloadWithResume({ index: App.screen.index + 1, step: 1, progress: 0, base: 0, skipped: [], weak: {}, elapsed: 0, reloadCount: 0 });
+    } else {
+      App.screen.index++;
+      setupJob();
+    }
   });
   var rt = $("btn-retry");
   if (rt) rt.addEventListener("click", function(){
+    if (App.lastStageUsedRecognition && App.screen){
+      reloadWithResume({ progress: 0, base: 0, skipped: [], weak: {}, elapsed: 0, reloadCount: 0 });
+      return;
+    }
     if (App.job.mode === "ra") App.tempoLevel++;
     var keepTempo = App.tempoLevel;
     setupJob();
@@ -1391,34 +1378,13 @@ function renderComplete(){
     restartGuideTimer();
   });
   $("btn-done-home").addEventListener("click", goHome);
-  var pt = $("btn-play-take");
-  if (pt) pt.addEventListener("click", function(){
-    if (!App.take || !App.take.blob) return;
-    blobToArrayBuffer(App.take.blob).then(function(buf){ playWithWebAudio(buf, pt); }).catch(function(){});
-  });
-  var sv = $("btn-save-take");
-  if (sv) sv.addEventListener("click", saveTake);
-  var dc = $("btn-discard-take");
-  if (dc) dc.addEventListener("click", function(){ discardTake(); renderCompleteRefreshTake(); });
-}
-function renderCompleteRefreshTake(){
-  /* 保存/破棄後に完了パネルだけ再描画（記録は二重保存しない） */
-  var area = $("complete-area");
-  if (!App.done || area.classList.contains("hidden")) return;
-  var stats = App.done;
-  /* take部分のみ差し替える簡易処理：パネル全体を再描画するが finishStage は呼ばない */
-  var keepDone = App.done;
-  renderComplete();
-  App.done = keepDone;
 }
 function goNextStep(nextStep){
-  discardTake();
   App.step = nextStep;
   App.done = null;
   $("complete-area").classList.add("hidden");
   $("complete-area").innerHTML = "";
   $("stage-area").classList.remove("hidden");
-  $("record-bar").classList.remove("hidden");
   renderBreathing();
   setupStage();
 }
@@ -1496,100 +1462,6 @@ function drawBreathing(){
   if (close) close.addEventListener("click", function(){ stopBreatheTimer(); renderBreathing(); });
   var skip = $("btn-breathe-skip");
   if (skip) skip.addEventListener("click", function(){ stopBreatheTimer(); renderBreathing(); });
-}
-
-/* ---- 録音（任意・保存は明示タップ時のみIndexedDB） ---- */
-function discardTake(){
-  if (App.take){ try { URL.revokeObjectURL(App.take.url); } catch(e){} App.take = null; }
-  App.recSaved = false;
-}
-function stopRecStream(){
-  if (App.recStream){ App.recStream.getTracks().forEach(function(t){ t.stop(); }); App.recStream = null; }
-}
-function stopRecordingInternal(){
-  var rec = App.mediaRecorder;
-  if (rec && rec.state !== "inactive"){ rec.onstop = null; try { rec.stop(); } catch(e){} }
-  App.mediaRecorder = null;
-  stopRecStream();
-  App.isRecording = false;
-  updateRecordBar();
-}
-function updateRecordBar(){
-  var btn = $("btn-record"), note = $("record-note"), err = $("record-err");
-  if (!btn) return;
-  if (App.isRecording){
-    btn.textContent = "⏹ 録音をとめる";
-    btn.classList.add("btn-rec-on"); btn.classList.add("px-btn");
-    btn.style.background = "var(--done)"; btn.style.color = "#fff";
-    note.textContent = "録音中…終わったら自動で止まるよ";
-  } else {
-    btn.textContent = "● 録音する";
-    btn.style.background = ""; btn.style.color = "";
-    note.textContent = App.take ? "録音できたよ。クリア後の画面で聞いて、保存するか選んでね" : "声を残したいときだけ。保存はクリア後に選べるよ";
-  }
-  err.classList.toggle("hidden", !App.recError);
-  if (App.recError) err.textContent = App.recError;
-}
-function startRecording(){
-  App.recError = null; updateRecordBar();
-  if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-    App.recError = "この環境では録音が使えなかったよ。練習はそのまま続けられるよ。";
-    updateRecordBar(); return;
-  }
-  navigator.mediaDevices.getUserMedia({ audio:true }).then(function(stream){
-    App.recStream = stream;
-    var mime = "";
-    try { if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported("audio/mp4")) mime = "audio/mp4"; } catch(e){}
-    var recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-    App.recChunks = [];
-    recorder.ondataavailable = function(e){ if (e.data && e.data.size > 0) App.recChunks.push(e.data); };
-    recorder.onstop = function(){
-      var blob = new Blob(App.recChunks, { type: recorder.mimeType || "audio/mp4" });
-      stopRecStream();
-      App.isRecording = false;
-      if (blob.size > 0){
-        discardTake();
-        App.take = { url: URL.createObjectURL(blob), blob: blob, mimeType: blob.type };
-      }
-      if (App.done) renderCompleteRefreshTake();
-      else updateRecordBar();
-    };
-    App.mediaRecorder = recorder;
-    recorder.start();
-    App.isRecording = true;
-    updateRecordBar();
-  }).catch(function(){
-    stopRecStream();
-    App.recError = "マイクの許可が得られなくて録音できなかったよ。練習はそのまま続けられるよ。";
-    updateRecordBar();
-  });
-}
-function stopRecording(){
-  var rec = App.mediaRecorder;
-  if (rec && rec.state !== "inactive") rec.stop();
-  else { stopRecStream(); App.isRecording = false; updateRecordBar(); }
-}
-function saveTake(){
-  var t = App.take;
-  if (!t) return;
-  var label = stageLabel();
-  var bufPromise;
-  if (t.blob.arrayBuffer) bufPromise = t.blob.arrayBuffer();
-  else bufPromise = new Promise(function(resolve, reject){
-    var fr = new FileReader();
-    fr.onload = function(){ resolve(fr.result); };
-    fr.onerror = function(){ reject(fr.error); };
-    fr.readAsArrayBuffer(t.blob);
-  });
-  bufPromise.then(function(buf){
-    return idbAdd({ label: label, day: todayKey(), ts: Date.now(), mimeType: t.mimeType, data: buf });
-  }).then(function(){
-    App.recSaved = true;
-    renderCompleteRefreshTake();
-  }).catch(function(){
-    App.recError = "保存できなかったよ。もう一度試してみてね。";
-    renderCompleteRefreshTake();
-  });
 }
 
 /* ---- ウォームアップ：あいうえお各3秒ロングトーン ---- */
@@ -1737,8 +1609,23 @@ $("btn-quit").addEventListener("click", goHome);
 $("btn-mic").addEventListener("click", function(){
   var E = App.engine;
   if (!E || App.done) return;
-  if (E.active){ E.stop(); }
-  else { App.base = App.progress; beginTimer(); App.verdictPending = false; E.start(); }
+  if (E.active){
+    var wasRecog = E.mode === "recognition";
+    E.stop();
+    if (wasRecog && !App.completed && !App.done && App.job && !App.job.warmup){
+      /* 手動停止でも同一ページ内の再開は効かないため、状態を保存して
+         再読み込み導線を案内する */
+      App.usedRecognition = true;
+      App.sessionEndedPending = true;
+      saveResumeState({});
+      E.notice = "認識を止めたよ。iPhoneでは同じページで認識を再開しても声が届かないことがあるので、続きはページを再読み込みしてから試してね。下のボタンで再読み込みできるよ。";
+      renderEngineUI();
+    }
+  }
+  else {
+    App.base = App.progress; beginTimer(); App.verdictPending = false; E.start();
+    if (E.mode === "recognition"){ App.usedRecognition = true; App.progressAtMicStart = App.progress; }
+  }
 });
 $("btn-tapnext").addEventListener("click", advanceOne);
 $("btn-skip1").addEventListener("click", skipOne);
@@ -1769,7 +1656,7 @@ function onRetryRecogTap(){
 $("link-retry-recog").addEventListener("click", onRetryRecogTap);
 $("btn-retry-recog-big").addEventListener("click", onRetryRecogTap);
 $("link-to-tap").addEventListener("click", function(){ if (App.engine) App.engine.useTap(); });
-$("btn-reload-page").addEventListener("click", function(){ window.location.reload(); });
+$("btn-reload-page").addEventListener("click", function(){ if (App.job && !App.done && App.screen && !App.job.warmup) saveResumeState({ reloadCount: 0 }); window.location.reload(); });
 $("voice-pace-seg").addEventListener("click", function(e){
   var b = e.target.closest("[data-vpace]");
   if (!b) return;
@@ -1778,11 +1665,6 @@ $("voice-pace-seg").addEventListener("click", function(e){
   for (var i = 0; i < btns.length; i++) btns[i].classList.toggle("selected", btns[i] === b);
   renderEngineUI();
 });
-$("btn-record").addEventListener("click", function(){
-  if (App.isRecording) stopRecording();
-  else startRecording();
-});
-
 /* ================================================================
    マイクテスト（ホームから開く専用画面）
    ①認識テスト：タップ直結で認識を開始し、イベントをライブ表示する。
@@ -1795,7 +1677,7 @@ function mtFreshRecog(){
   return { started:false, audioStart:false, soundStart:false, speechStart:false, resultText:"", resultCount:0, lastError:null, lastEvent:"―", startedAt:0, ended:false };
 }
 var MT = {
-  recog: mtFreshRecog(), recogObj: null,
+  recog: mtFreshRecog(), recogObj: null, ranOnce: false, repeatBlocked: false,
   voice: { perm:"unknown", ok:false, level:0, running:false },
   stream: null, ctx: null, raf: null
 };
@@ -1805,9 +1687,13 @@ function mtRecogJudge(){
   if (r.ended) return "ng";
   return "pending";
 }
+function mtEverOk(){
+  try { return sessionStorage.getItem("katsuzetsu-mt-ever-ok") === "1"; } catch(e){ return false; }
+}
 function mtSummaryLine(){
   var j = mtRecogJudge(), v = MT.voice;
-  if (j === "ok") return "音声認識が使えます。そのまま練習で使ってね。";
+  if (j === "ok") return "認識は届いたよ。iPhoneの仕様で、同じページでは2回目の認識が効かないことがあるよ。ページを開き直すとまた使えるよ。";
+  if (mtEverOk() && j === "ng") return "認識は1回目は届いたよ。iPhoneの仕様で、ページを開き直すとまた使えるよ。";
   if (j === "ng" && v.ok) return "認識は届かなかったよ。声で進むモードがおすすめです。";
   if (j === "ng") return "認識は届かなかったよ。音声入力モードがおすすめです（②で声レベルも確認してね）。";
   if (v.ok) return "声レベルはOK。①の認識テストも試してね。";
@@ -1845,6 +1731,9 @@ function renderMicTest(){
     : j === "ng" ? "今回は認識に声が届かなかったよ"
     : (r.started && !r.ended) ? "聞き取り中…「おはようございます」と言ってね" : "";
   $("btn-mt-recog").textContent = (r.started && !r.ended) ? "🎙️ テスト中…（とめる）" : "🎙️ テスト開始";
+  var mtReloadBtn = $("btn-mt-reload");
+  if (mtReloadBtn) mtReloadBtn.classList.toggle("hidden", !(r.ended || MT.repeatBlocked));
+  if (MT.repeatBlocked) $("mt-recog-verdict").textContent = "iPhoneでは同じページで2回目の認識が効かないことがあるよ。下のボタンでページを再読み込みして、最初からテストしてね。";
   $("mt-voice-perm").textContent = "マイク許可：" + (v.perm === "granted" ? "○ 許可されているよ" : v.perm === "denied" ? "× 許可が得られなかったよ" : v.perm === "unavailable" ? "― この環境では使えないよ" : "未確認（②を開始すると確認できるよ）");
   $("btn-mt-voice").textContent = v.running ? "🔊 確認中…（とめる）" : "🔊 レベル確認開始";
   $("mt-summary").textContent = mtSummaryLine();
@@ -1867,6 +1756,14 @@ function mtStopRecog(){
 function mtStartRecog(){
   /* タップ直結：この関数から start() まで同期。getUserMedia は呼ばない */
   if (MT.recogObj){ mtStopRecog(); MT.recog.ended = true; renderMicTest(); return; }
+  if (MT.ranOnce){
+    /* 同一ページ内での2回目のテストは開始しない（開始しても声が届かないため）。
+       再テストはページ再読み込みで最初から行う */
+    MT.repeatBlocked = true;
+    renderMicTest();
+    return;
+  }
+  MT.ranOnce = true;
   mtStopVoice();
   var Ctor = getRecognitionCtor();
   MT.recog = mtFreshRecog();
@@ -1884,6 +1781,7 @@ function mtStartRecog(){
   r.onspeechstart = function(){ st.speechStart = true; st.soundStart = true; note("speechstart"); renderMicTest(); };
   r.onresult = function(ev){
     st.resultCount += 1; st.soundStart = true;
+    try { sessionStorage.setItem("katsuzetsu-mt-ever-ok", "1"); } catch(e){}
     var text = "";
     for (var i = 0; i < ev.results.length; i++){
       var alt = ev.results[i] && ev.results[i][0];
@@ -1951,6 +1849,10 @@ $("menu-mictest").addEventListener("click", openMicTest);
 $("btn-test-back").addEventListener("click", closeMicTest);
 $("btn-mt-recog").addEventListener("click", mtStartRecog);
 $("btn-mt-voice").addEventListener("click", mtStartVoice);
+$("btn-mt-reload").addEventListener("click", function(){
+  try { sessionStorage.setItem(LS_MT_RETURN, "1"); } catch(e){}
+  window.location.reload();
+});
 $("btn-mt-copy").addEventListener("click", function(){
   var text = mtDiagText();
   var note = $("mt-copy-note");
@@ -1971,11 +1873,12 @@ $("btn-mt-copy").addEventListener("click", function(){
 
 /* ================================================================
    練習履歴のリセット
-   消すのは localStorage の履歴・苦手な音のもと・認識判定だけ。
-   録音（IndexedDB）は消さない。自分の文は選択制（既定は残す）。
+   消すのは localStorage の履歴・苦手な音のもと・認識判定・再開状態だけ。
+   自分の文は選択制（既定は残す）。
    ================================================================ */
 var resetDeleteCustoms = false;
 function performHistoryReset(deleteCustoms){
+  clearResumeState();
   try { localStorage.removeItem(LS_H); } catch(e){}
   try { localStorage.removeItem(LS_VERDICT); } catch(e){}
   if (deleteCustoms){ try { localStorage.removeItem(LS_C); } catch(e){} }
@@ -2011,8 +1914,6 @@ $("btn-reset-do").addEventListener("click", function(){
 var customs = loadJSON(LS_C, []);
 var pickerOpen = { vowel:false, slow:false, ra:false };
 var customError = "";
-var confirmDeleteRecId = null;
-var recBuffers = {}; /* 録音一覧の再生用データ（id → ArrayBuffer） */
 
 function computeStats(history){
   var tk = todayKey();
@@ -2072,7 +1973,6 @@ function renderHome(){
     }).join("");
   } else hs.style.display = "none";
   renderPickers();
-  renderRecordings();
 }
 function customRowsHTML(mode){
   return customs.map(function(c, i){
@@ -2176,49 +2076,10 @@ $("menu-start").addEventListener("click", function(){
   ], true);
 });
 
-/* ---- 録音一覧（IndexedDB） ---- */
-function renderRecordings(){
-  var list = $("recordings-list");
-  idbAll().then(function(recs){
-    recs.sort(function(a, b){ return a.ts - b.ts; }); /* 古い順：一番最初が「はじめての録音」 */
-    if (!recs.length){
-      list.innerHTML = '<div class="px-card-flat" style="padding:14px 16px; font-size:.9rem; color:var(--dim)">まだ保存した録音はないよ。練習画面の「録音する」から残せるよ。</div>';
-      return;
-    }
-    var firstId = recs[0].id;
-    var disp = recs.slice().reverse(); /* 表示は新しい順 */
-    recBuffers = {};
-    list.innerHTML = disp.map(function(r){
-      recBuffers[r.id] = r.data; /* 再生用に音声データを保持（Web Audioで再生） */
-      var badge = r.id === firstId ? '<span class="px-chip first-badge">はじめての録音</span>' : "";
-      var del = confirmDeleteRecId === r.id
-        ? '<span style="display:inline-flex; align-items:center; gap:8px"><span style="font-size:.85rem; font-weight:700; color:var(--done)">本当に削除する？</span><button type="button" class="px-btn" data-rec-del-yes="' + r.id + '" style="background:var(--done); color:#fff; font-size:.85rem; padding:6px 12px">削除する</button><button type="button" class="link-btn" data-rec-del-no="1">やめる</button></span>'
-        : '<button type="button" class="link-btn" data-rec-del="' + r.id + '">🗑 削除</button>';
-      return '<div class="px-card-flat rec-item"><div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px"><span style="font-weight:900; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">' + esc(r.label) + "</span>" + badge + '</div><p class="font-pixel" style="font-size:.72rem; color:var(--dim)">' + esc(r.day) + '</p><div style="margin-top:8px"><button type="button" class="px-btn" data-rec-play="' + r.id + '" style="font-size:.9rem; padding:8px 16px">▶ 再生する</button></div><div style="display:flex; justify-content:flex-end; margin-top:4px">' + del + "</div></div>";
-    }).join("");
-  });
-}
-document.addEventListener("click", function(e){
-  var play = e.target.closest("[data-rec-play]");
-  if (play){
-    var buf = recBuffers[Number(play.getAttribute("data-rec-play"))];
-    if (buf) playWithWebAudio(buf, play);
-    return;
-  }
-  var yes = e.target.closest("[data-rec-del-yes]");
-  if (yes){
-    idbDelete(Number(yes.getAttribute("data-rec-del-yes"))).then(function(){
-      confirmDeleteRecId = null;
-      renderRecordings();
-    });
-    return;
-  }
-  var no = e.target.closest("[data-rec-del-no]");
-  if (no){ confirmDeleteRecId = null; renderRecordings(); return; }
-  var del = e.target.closest("[data-rec-del]");
-  if (del){ confirmDeleteRecId = Number(del.getAttribute("data-rec-del")); renderRecordings(); }
-});
-
 /* ---- 初期化 ---- */
 applyMotion();
 renderHome();
+var mtReturn = false;
+try { mtReturn = sessionStorage.getItem(LS_MT_RETURN) === "1"; if (mtReturn) sessionStorage.removeItem(LS_MT_RETURN); } catch(e){}
+if (mtReturn) openMicTest();
+else restoreResumeIfAny();

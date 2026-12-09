@@ -64,7 +64,7 @@
 
         <div class="px-card-flat" style="margin-top:14px; padding:12px 16px; background:var(--guide-soft)">
           <p class="font-pixel" style="font-size:.85rem; color:var(--teal-deep)">🎙️ 音声認識のテスト方法</p>
-          <p style="font-size:.88rem; margin-top:4px">タブを閉じて開き直し、最初にマイクボタンを押して「おはようございます」と普通に言ってみてね。先に声で進むモードや録音の再生を使うと、音の仕組みが競合して認識に声が届かなくなることがあるよ。声で進むモードや録音の再生を使ったあとは、タブを閉じて開き直してから、最初に認識を試すと確実だよ。声で進むモードを先に始めてしまうと、そのあとは認識のテストにならないので気をつけてね。iPhoneの音声入力の言語が日本語になっているかも確認してね（設定 → 一般 → キーボード → 音声入力）。</p>
+          <p style="font-size:.88rem; margin-top:4px">認識は「1ページにつき1回」が合言葉だよ。マイクを押して言い終わると、進み具合を保存してページが自動で開き直り、続きから再開できるよ（iPhoneでは、同じページで認識を再開すると声が届かなくなるためだよ）。先に声で進むモードを使うと、そのあとは認識のテストにならないので気をつけてね。iPhoneの音声入力の言語が日本語になっているかも確認してね（設定 → 一般 → キーボード → 音声入力）。</p>
           <p style="font-size:.88rem; margin-top:6px">認識が使えないときは、練習画面の「音声入力モード」も試してみてね。入力欄をタップして、キーボードのマイクボタンを押して話すと、入力された文字に合わせて進むよ。キーボードの音声入力（OSの機能）を使うので、このモードはマイクの許可がいらないよ。</p>
         </div>
 
@@ -108,18 +108,12 @@
           <div id="history-list" style="display:flex; flex-direction:column; gap:8px; margin-top:12px"></div>
         </section>
 
-        <section class="block" aria-label="録音ききくらべ">
-          <h2 class="font-pixel">🎧 録音ききくらべ</h2>
-          <p class="sub">練習中の録音は、「保存する」を押したものだけがこの端末のブラウザ内（IndexedDB）に保存されるよ。はじめての録音と聞き比べて、変化を確かめてね。</p>
-          <div id="recordings-list" style="display:flex; flex-direction:column; gap:10px; margin-top:12px"></div>
-        </section>
 
         <section class="block" aria-label="練習履歴のリセット">
           <button type="button" class="px-btn" id="btn-reset-open" style="width:100%">🗑 練習履歴をリセット</button>
           <div class="px-card-flat hidden" id="reset-panel" style="margin-top:10px; padding:14px 16px">
             <p style="font-weight:900">本当にリセットする？</p>
             <p style="font-size:.9rem; margin-top:4px">今日の回数・連続日数・苦手な音・過去の記録が消えます。元に戻せません。</p>
-            <p style="font-size:.9rem; margin-top:4px">録音は消えません（録音は上の「録音ききくらべ」から1つずつ削除できます）。</p>
             <p class="font-pixel" style="font-size:.85rem; color:var(--dim); margin-top:12px">自分の文（追加した文）の扱い</p>
             <div class="seg3" style="grid-template-columns:1fr 1fr" role="group" aria-label="自分の文の扱い">
               <button type="button" class="px-btn selected" id="reset-keep-custom">残す</button>
@@ -138,7 +132,7 @@
         </figure>
 
         <footer class="px-card-flat foot">
-          <p>音声認識はブラウザの機能で行われ、聞き取り用の音声がこのアプリに残ることはありません。録音は、練習画面で「保存する」を押したときだけ、この端末のブラウザ内（IndexedDB）に保存されます（上の「録音ききくらべ」からいつでも削除できます）。</p>
+          <p>音声認識はブラウザの機能で行われ、聞き取り用の音声がこのアプリに残ることはありません。このアプリは音声を保存したり再生したりしないよ。</p>
           <p>認識はSafariのタブで開いたときに一番よく動くよ。ホーム画面に追加したアプリ表示では音声認識が動かないことがあります。その場合は、マイクの声の大きさで文字が進む「声で進むモード」に自動で切り替わります。</p>
           <p>母音読みの出典：<a href="https://iam.tv/column/204/" target="_blank" rel="noreferrer">インターナショナル・メディア学院コラム「母音読み」</a></p>
         </footer>
@@ -154,16 +148,11 @@
         <!-- breathing guide -->
         <div id="breathe-area"></div>
 
-        <!-- recorder bar -->
-        <div class="record-bar" id="record-bar">
-          <button type="button" class="px-btn" id="btn-record" style="font-size:.9rem; padding:10px 16px">● 録音する</button>
-          <span class="rb-note" id="record-note">声を残したいときだけ。保存はクリア後に選べるよ</span>
-          <span class="rb-err hidden" id="record-err"></span>
-        </div>
-
         <!-- stage -->
         <div id="stage-area">
           <div class="notice-box px-card-flat hidden" id="verdict-banner" style="margin-top:0; margin-bottom:12px">前回は認識が使えませんでした。もう一度試す場合はこちら。下の「音声認識をもう一度試す」ボタンで判定を消せるよ。消したあとマイクボタンを押すと、最初から認識を試せるよ（声モードを先に始めると認識のテストにならないよ）。</div>
+
+          <div class="notice-box px-card-flat hidden" id="resume-banner" style="margin-top:0; margin-bottom:12px">前回の続きから再開したよ。マイクをタップして、続きを言ってね🎙️</div>
 
           <div id="p-header"></div>
 
@@ -259,7 +248,7 @@
         </div>
 
         <div class="px-card-flat" style="padding:12px 16px; background:var(--lav); font-size:.9rem; line-height:1.7">
-          テストはタブを開き直して最初に行うと正確だよ。声モードや録音再生を先に使うと認識テストが失敗することがあるよ。①→②の順番で試してね。テスト結果は練習履歴には記録されないよ。
+          テストはタブを開き直して最初に行うと正確だよ。声モードを先に使うと認識テストが失敗することがあるよ。①→②の順番で試してね。テスト結果は練習履歴には記録されないよ。
         </div>
 
         <div class="px-card" style="margin-top:14px; padding:16px">
@@ -272,6 +261,7 @@
             <div class="rb-b" id="mt-recog-text">（まだ聞き取っていません）</div>
           </div>
           <p id="mt-recog-verdict" style="font-weight:900; margin-top:10px"></p>
+          <button type="button" class="px-btn big hidden" id="btn-mt-reload" style="margin-top:10px">🔄 ページを再読み込みしてもう一度テスト</button>
         </div>
 
         <div class="px-card" style="margin-top:14px; padding:16px">
