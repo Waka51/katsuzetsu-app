@@ -165,6 +165,66 @@ function esc(s){
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 }
 
+/* ================================================================
+   音声入力モード（キーボードのディクテーション）マッチング
+   iOSキーボードの音声入力で入力欄に入った文字列を正規化し、
+   課題の許容形（モーラ列の配列）と照合して進捗インデックスを返す。
+   漢字混じりの音声入力結果は、下の読み替え表でひらがなに戻してから
+   照合する（長い表記から順に適用すること）。
+   ================================================================ */
+var DICT_READINGS = [
+  ["有難う御座います","ありがとうございます"],
+  ["有難うございます","ありがとうございます"],
+  ["宜しくお願いします","よろしくおねがいします"],
+  ["自爆少年花子くん","じばくしょうねんはなこくん"],
+  ["自爆少年花子君","じばくしょうねんはなこくん"],
+  ["お願いします","おねがいします"],
+  ["御座います","ございます"],
+  ["有難う","ありがとう"],
+  ["有り難う","ありがとう"],
+  ["助かる","たすかる"],
+  ["宜しく","よろしく"],
+  ["お願い","おねがい"],
+  ["花子くん","はなこくん"],
+  ["花子君","はなこくん"],
+  ["少年","しょうねん"],
+  ["自爆","じばく"],
+  ["花子","はなこ"],
+  ["赤い","あかい"],
+  ["雨んぼ","あめんぼ"]
+];
+function dictToMorae(raw){
+  var s = String(raw);
+  DICT_READINGS.forEach(function(pair){
+    s = s.split(pair[0]).join(pair[1]);
+  });
+  /* カタカナ→ひらがな・句読点/空白の除去・モーラ分割は transcriptToMorae が担う。
+     長音「ー」はモーラとして残るが、matchProgress 側で余分なモーラとして
+     読み飛ばされるため、表記揺れを吸収できる */
+  return transcriptToMorae(s);
+}
+/* 課題の許容形：基本は課題のモーラ列そのもの。原文ステップ（母音モードの
+   ステップ2・3）では母音列でも進められるよう、母音形も許容形に加える。
+   どの許容形も課題のモーラ列と位置が1対1で対応する（同じ長さ）。 */
+function dictTargetForms(exercise, job, step){
+  var forms = [exercise.flat];
+  if (job && job.sourceText && job.mode === "vowel" && step !== 1){
+    forms.push(toVowelMorae(splitMorae(cleanText(job.sourceText))));
+  }
+  return forms;
+}
+/* 入力文字列から到達できる最大の進捗インデックスを返す（純粋関数） */
+function dictMatchProgress(forms, autoPass, base, rawText){
+  var heard = dictToMorae(rawText);
+  if (!heard.length) return base;
+  var best = base;
+  for (var i = 0; i < forms.length; i++){
+    var res = matchProgress(forms[i], heard, autoPass, base);
+    if (res.matched > best) best = res.matched;
+  }
+  return best;
+}
+
 /* ============ 口の形ガイド（Muse版 MouthShape の移植） ============ */
 var MOUTH_HINTS = {
   a:{ kana:"あ", hint:"口を縦に大きく開けて、下あごを下げて" },
@@ -250,9 +310,29 @@ function todayKey(d){
   var m = ("0" + (d.getMonth() + 1)).slice(-2), dd = ("0" + d.getDate()).slice(-2);
   return d.getFullYear() + "-" + m + "-" + dd;
 }
-function loadVerdict(){ try { return localStorage.getItem(LS_VERDICT) === "unusable"; } catch(e){ return false; } }
+/* 認識不可の判定はアプリのバージョンとセットで保存する。バージョンが
+   変わったら旧判定は無効化し、まず認識を試せる状態で開始する
+   （旧判定が残っていると、開き直しても最初から声モードになってしまい
+   クリーンな認識テストができないため）。 */
+var APP_VERSION = "2026-12-09-v7";
+function loadVerdict(){
+  try {
+    var raw = localStorage.getItem(LS_VERDICT);
+    if (!raw) return false;
+    var data = null;
+    try { data = JSON.parse(raw); } catch(e){}
+    if (!data || data.version !== APP_VERSION || data.verdict !== "unusable"){
+      try { localStorage.removeItem(LS_VERDICT); } catch(e){}
+      return false;
+    }
+    return true;
+  } catch(e){ return false; }
+}
 function saveVerdict(unusable){
-  try { if (unusable) localStorage.setItem(LS_VERDICT, "unusable"); else localStorage.removeItem(LS_VERDICT); } catch(e){}
+  try {
+    if (unusable) localStorage.setItem(LS_VERDICT, JSON.stringify({ version: APP_VERSION, verdict: "unusable" }));
+    else localStorage.removeItem(LS_VERDICT);
+  } catch(e){}
 }
 
 /* ============ 録音（IndexedDB：端末内のみ） ============ */
@@ -297,6 +377,56 @@ function idbDelete(id){
       tx.onerror = function(){ reject(tx.error); };
     });
   }).catch(function(){});
+}
+
+/* ================================================================
+   録音の再生：Web Audio API 経由（AudioContext + decodeAudioData +
+   BufferSource）。audio 要素（HTMLAudioElement）は使わない。
+   iOS Safari では HTMLAudioElement の再生が OS のオーディオ
+   セッションを占有し、SpeechRecognition のマイク入力と競合して
+   「audiostart は出るのに結果が来ない」状態になるため。
+   AudioContext は再生ボタンが押されたときにだけ遅延生成する
+   （認識を試すセッションでは、認識開始前に生成しない）。
+   ================================================================ */
+var playbackCtx = null, playbackSource = null, playbackBtn = null;
+function stopPlayback(){
+  if (playbackSource){ try { playbackSource.stop(); } catch(e){} playbackSource = null; }
+  if (playbackBtn){ playbackBtn.textContent = "▶ 再生する"; playbackBtn = null; }
+}
+function playWithWebAudio(arrayBuffer, btn){
+  if (playbackBtn === btn && playbackSource){ stopPlayback(); return; }
+  stopPlayback();
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || !arrayBuffer) return;
+  if (!playbackCtx) playbackCtx = new AC();
+  if (playbackCtx.state === "suspended"){ try { playbackCtx.resume(); } catch(e){} }
+  /* decodeAudioData は渡したバッファを detach するのでコピーを渡す */
+  playbackCtx.decodeAudioData(arrayBuffer.slice(0)).then(function(audioBuf){
+    var src = playbackCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(playbackCtx.destination);
+    src.onended = function(){
+      if (playbackSource === src){
+        playbackSource = null;
+        if (playbackBtn === btn){ btn.textContent = "▶ 再生する"; playbackBtn = null; }
+      }
+    };
+    playbackSource = src; playbackBtn = btn;
+    btn.textContent = "⏹ とめる";
+    src.start(0);
+  }).catch(function(){
+    if (playbackBtn === btn) playbackBtn = null;
+    btn.textContent = "▶ 再生する";
+  });
+}
+function blobToArrayBuffer(blob){
+  if (blob.arrayBuffer) return blob.arrayBuffer();
+  return new Promise(function(resolve, reject){
+    var fr = new FileReader();
+    fr.onload = function(){ resolve(fr.result); };
+    fr.onerror = function(){ reject(fr.error); };
+    fr.readAsArrayBuffer(blob);
+  });
 }
 
 /* ============ うごき ON/OFF（保存対応） ============ */
@@ -486,7 +616,7 @@ function createEngine(){
     /* 判定保存：タップ直結の自動再試行まで失敗した場合のみ */
     saveVerdict(true);
     E.recognitionUnavailable = true;
-    E.notice = "音声認識に声が届かなかったよ。声で進むモードに切り替えるね。もう一度認識を試すときは、下の「ページを再読み込みして認識を試す」ボタンで再読み込みしてから、最初にマイクボタンを押して試すと確実だよ。";
+    E.notice = "音声認識に声が届かなかったよ。声で進むモードに切り替えるね。もう一度認識を試すときは、タブを閉じて開き直し、最初にマイクボタンを押して試してね（先に声で進むモードや録音の再生を使うと、音の仕組みが競合して認識が効かなくなることがあるよ）。";
     emit();
     startVoice();
   }
@@ -645,6 +775,20 @@ function createEngine(){
     E.stop();
     setMode("tap"); E.phase = "tap"; E.notice = null; emit();
   };
+  /* 音声入力モード：認識もマイク監視も使わない。入力欄の input イベントで
+     アプリ側（onDictInput）が進捗を進める。マイク許可は不要。 */
+  E.useDictation = function(){
+    E.notice = null;
+    wantActive = false;
+    diagnosing = false;
+    awaitingRetap = false;
+    stopRecognition();
+    stopMonitor();
+    committedMorae = []; committedText = ""; lastFullMorae = [];
+    E.heardText = ""; E.heardMorae = [];
+    E.active = false;
+    setMode("dictation"); E.phase = "dictation"; emit();
+  };
   E.retryRecognition = function(){
     /* このリンクのタップも新しいジェスチャー：同期的に直結再プローブする */
     saveVerdict(false);
@@ -700,7 +844,7 @@ var App = {
   progress: 0, skipped: [], weak: {},
   started: false, startTime: null, elapsed: 0,
   guideIndex: 0, base: 0, completed: false, lastVowel: null,
-  voicePace: "normal", lastVoiceAdvance: 0,
+  voicePace: "normal", lastVoiceAdvance: 0, verdictPending: false,
   timers: [],
   /* recorder */
   take: null, isRecording: false, recError: null, recSaved: false,
@@ -744,6 +888,7 @@ function stageLabel(){
 function showView(name){
   $("view-home").classList.toggle("hidden", name !== "home");
   $("view-practice").classList.toggle("hidden", name !== "practice");
+  $("view-test").classList.toggle("hidden", name !== "test");
   window.scrollTo(0, 0);
 }
 function startScreen(queue, fromMenu){
@@ -753,6 +898,7 @@ function startScreen(queue, fromMenu){
 }
 function setupJob(){
   teardownStage();
+  stopPlayback();
   stopBreatheTimer();
   stopRecordingInternal();
   discardTake();
@@ -783,6 +929,7 @@ function setupJob(){
 }
 function goHome(){
   teardownStage();
+  stopPlayback();
   stopBreatheTimer();
   stopWarmup();
   stopRecordingInternal();
@@ -798,6 +945,10 @@ function setupStage(){
   App.started = false; App.startTime = null; App.elapsed = 0;
   App.guideIndex = 0; App.base = 0; App.completed = false; App.lastVowel = null;
   App.lastVoiceAdvance = 0;
+  $("dict-input").value = ""; /* 入力欄は課題ごとにクリアする */
+  /* 保存済みの認識不可判定があれば、マイク未使用のうちから案内と
+     再試行ボタンを出す（マイク開始→停止を経ないと消せない導線にしない） */
+  App.verdictPending = loadVerdict();
   App.engine = createEngine();
   var E = App.engine;
   E.onState = renderEngineUI;
@@ -866,6 +1017,22 @@ function onHeard(){
   if (res.matched > App.progress){
     beginTimer();
     App.progress = res.matched;
+    renderTarget();
+    checkComplete();
+  }
+}
+/* 音声入力モード：入力欄の文字列を許容形と照合して進める。
+   進捗は前進のみ（入力を消しても戻らない）。不一致はスキップに数えない。 */
+function onDictInput(){
+  var E = App.engine;
+  if (!E || E.mode !== "dictation" || App.completed || App.done) return;
+  var best = dictMatchProgress(
+    dictTargetForms(App.exercise, App.job, App.step),
+    App.exercise.autoPass, App.base, $("dict-input").value
+  );
+  if (best > App.progress){
+    beginTimer();
+    App.progress = best;
     renderTarget();
     checkComplete();
   }
@@ -1077,12 +1244,13 @@ function renderEngineUI(){
     : E.phase === "needs-retap" ? "再タップ待ち（タップ直結で再開）"
     : E.mode === "recognition" ? "音声認識モード"
     : E.mode === "voice" ? (E.recognitionUnavailable ? "声で進むモード（この環境では音声認識が使えません）" : "声で進むモード")
+    : E.mode === "dictation" ? "音声入力モード（キーボードの音声入力で進むよ）"
     : "タップモード";
   $("live-badge").classList.toggle("hidden", !E.active);
   $("check-panel").classList.toggle("hidden", E.phase !== "checking");
   /* 診断表示 */
   var d = E.diagnostics;
-  var showDiag = E.phase === "checking" || E.phase === "needs-retap" || E.mode !== "tap" || E.recognitionUnavailable || d.micPermission !== "unknown" || d.lastError !== null || (d.startMethod && d.startMethod !== "―");
+  var showDiag = E.phase === "checking" || E.phase === "needs-retap" || E.mode === "recognition" || E.mode === "voice" || E.recognitionUnavailable || d.micPermission !== "unknown" || d.lastError !== null || (d.startMethod && d.startMethod !== "―");
   var diag = $("diag-line");
   diag.classList.toggle("hidden", !showDiag);
   if (showDiag){
@@ -1104,6 +1272,8 @@ function renderEngineUI(){
       ? "声が出ているあいだ、1モーラ約" + (VOICE_PACE_MS[App.voicePace] / 1000).toFixed(2).replace(/0$/, "") + "秒のペースで文字が進むよ。声が止まると少し待ってから止まります"
       : "マイクをはじめると、声の大きさがここに出るよ";
   }
+  /* 音声入力モード */
+  $("dict-ctl").classList.toggle("hidden", E.mode !== "dictation");
   /* 認識結果 */
   $("recog-box").classList.toggle("hidden", E.mode !== "recognition");
   if (E.mode === "recognition") $("recog-text").textContent = E.heardText || "（まだ聞き取っていません）";
@@ -1117,8 +1287,12 @@ function renderEngineUI(){
   else { mb.textContent = "🎤 マイクをはじめる"; mb.classList.add("accent"); }
   $("btn-back1").disabled = App.progress === 0;
   /* モード切替リンク */
-  $("link-to-voice").classList.toggle("hidden", !(E.mode === "recognition" || E.phase === "needs-retap"));
+  $("link-to-voice").classList.toggle("hidden", !(E.mode === "recognition" || E.mode === "dictation" || E.phase === "needs-retap"));
+  $("link-to-dict").classList.toggle("hidden", E.mode === "dictation");
   $("link-retry-recog").classList.toggle("hidden", !(E.recognitionUnavailable && E.mode !== "recognition"));
+  /* 判定が残っている場合は、開いた時点から目立つボタンで再試行できるようにする */
+  $("verdict-banner").classList.toggle("hidden", !App.verdictPending);
+  $("btn-retry-recog-big").classList.toggle("hidden", !((E.recognitionUnavailable || App.verdictPending) && E.mode !== "recognition"));
   $("link-to-tap").classList.toggle("hidden", E.mode === "tap" && E.phase !== "needs-retap");
   /* 声レベル確認（getUserMedia）を使った後は、再読み込みしてからの認識再試行が確実 */
   $("btn-reload-page").classList.toggle("hidden", !(E.recognitionUnavailable && E.mode === "voice"));
@@ -1163,7 +1337,7 @@ function renderComplete(){
     takeHtml = '<div class="px-card-flat take-box"><p class="font-pixel" style="font-size:.85rem; color:var(--teal-deep)">今日の声を聞いてみよう</p>';
     if (App.recError) takeHtml += '<p style="font-size:.9rem; margin-top:4px">' + esc(App.recError) + "</p>";
     if (App.take){
-      takeHtml += '<audio controls src="' + App.take.url + '" preload="metadata">録音を再生できませんでした</audio>';
+      takeHtml += '<div style="margin-top:8px"><button type="button" class="px-btn" id="btn-play-take" style="font-size:.9rem; padding:10px 16px">▶ 再生する</button></div>';
       if (App.recSaved){
         takeHtml += '<p class="saved-line">✓ 保存したよ。ホームの「録音ききくらべ」でいつでも聞けるよ</p>';
       } else {
@@ -1217,6 +1391,11 @@ function renderComplete(){
     restartGuideTimer();
   });
   $("btn-done-home").addEventListener("click", goHome);
+  var pt = $("btn-play-take");
+  if (pt) pt.addEventListener("click", function(){
+    if (!App.take || !App.take.blob) return;
+    blobToArrayBuffer(App.take.blob).then(function(buf){ playWithWebAudio(buf, pt); }).catch(function(){});
+  });
   var sv = $("btn-save-take");
   if (sv) sv.addEventListener("click", saveTake);
   var dc = $("btn-discard-take");
@@ -1559,13 +1738,36 @@ $("btn-mic").addEventListener("click", function(){
   var E = App.engine;
   if (!E || App.done) return;
   if (E.active){ E.stop(); }
-  else { App.base = App.progress; beginTimer(); E.start(); }
+  else { App.base = App.progress; beginTimer(); App.verdictPending = false; E.start(); }
 });
 $("btn-tapnext").addEventListener("click", advanceOne);
 $("btn-skip1").addEventListener("click", skipOne);
 $("btn-back1").addEventListener("click", backOne);
+$("dict-input").addEventListener("input", onDictInput);
+$("btn-dict-clear").addEventListener("click", function(){
+  $("dict-input").value = "";
+  $("dict-input").focus();
+});
+$("link-to-dict").addEventListener("click", function(){ if (App.engine) App.engine.useDictation(); });
 $("link-to-voice").addEventListener("click", function(){ if (App.engine) App.engine.switchToVoice(); });
-$("link-retry-recog").addEventListener("click", function(){ if (App.engine) App.engine.retryRecognition(); });
+/* 「音声認識をもう一度試す」：マイク未使用で判定だけ残っているときは、
+   判定を消すだけにとどめる（getUserMedia を一切動かさない）。
+   次にマイクボタンを押したとき、判定なしで直結認識が始まる。
+   練習中（声モード等）に押した場合は、その場で直結の再試行に入る。 */
+function onRetryRecogTap(){
+  var E = App.engine;
+  if (!E) return;
+  if (App.verdictPending && !E.active && E.mode === "tap"){
+    saveVerdict(false);
+    App.verdictPending = false;
+    E.notice = "判定を消したよ。このまま下のマイクボタンを押すと、最初から音声認識を試せるよ。";
+    renderEngineUI();
+    return;
+  }
+  E.retryRecognition();
+}
+$("link-retry-recog").addEventListener("click", onRetryRecogTap);
+$("btn-retry-recog-big").addEventListener("click", onRetryRecogTap);
 $("link-to-tap").addEventListener("click", function(){ if (App.engine) App.engine.useTap(); });
 $("btn-reload-page").addEventListener("click", function(){ window.location.reload(); });
 $("voice-pace-seg").addEventListener("click", function(e){
@@ -1582,12 +1784,235 @@ $("btn-record").addEventListener("click", function(){
 });
 
 /* ================================================================
+   マイクテスト（ホームから開く専用画面）
+   ①認識テスト：タップ直結で認識を開始し、イベントをライブ表示する。
+     認識開始前に getUserMedia / AudioContext は一切使わない。
+   ②声レベルテスト：認識テストの後に getUserMedia でレベルを見る。
+   ③判定まとめ＋診断テキストのコピー。
+   テスト結果は練習履歴に記録しない。判定（localStorage）も書き換えない。
+   ================================================================ */
+function mtFreshRecog(){
+  return { started:false, audioStart:false, soundStart:false, speechStart:false, resultText:"", resultCount:0, lastError:null, lastEvent:"―", startedAt:0, ended:false };
+}
+var MT = {
+  recog: mtFreshRecog(), recogObj: null,
+  voice: { perm:"unknown", ok:false, level:0, running:false },
+  stream: null, ctx: null, raf: null
+};
+function mtRecogJudge(){
+  var r = MT.recog;
+  if (r.resultCount > 0) return "ok";
+  if (r.ended) return "ng";
+  return "pending";
+}
+function mtSummaryLine(){
+  var j = mtRecogJudge(), v = MT.voice;
+  if (j === "ok") return "音声認識が使えます。そのまま練習で使ってね。";
+  if (j === "ng" && v.ok) return "認識は届かなかったよ。声で進むモードがおすすめです。";
+  if (j === "ng") return "認識は届かなかったよ。音声入力モードがおすすめです（②で声レベルも確認してね）。";
+  if (v.ok) return "声レベルはOK。①の認識テストも試してね。";
+  return "まだテストしていないよ。①から順番に試してね。";
+}
+function mtDiagText(){
+  var r = MT.recog, v = MT.voice;
+  var perm = v.perm === "granted" ? "○" : v.perm === "denied" ? "×" : r.audioStart ? "○（認識側で確認）" : "未確認";
+  var level = v.ok ? "○" : (v.perm !== "unknown" ? "×" : "未実施");
+  return "【マイクテスト診断】\n"
+    + "マイク許可 " + perm
+    + " ・ audiostart " + (r.audioStart ? "○" : "×")
+    + " ・ soundstart " + (r.soundStart ? "○" : "×")
+    + " ・ speechstart " + (r.speechStart ? "○" : "×")
+    + " ・ 認識結果 " + r.resultCount + "件"
+    + " ・ interim: " + (IS_IOS ? "off" : "on")
+    + " ・ 最後のイベント: " + r.lastEvent
+    + (r.lastError ? " ・ エラー：" + r.lastError : "")
+    + "\n認識結果テキスト：" + (r.resultText || "（なし）")
+    + "\n声レベル確認 " + level
+    + "\n判定：" + mtSummaryLine();
+}
+function renderMicTest(){
+  var r = MT.recog, v = MT.voice;
+  $("mt-recog-status").textContent = !r.started ? "まだ開始していないよ"
+    : "audiostart " + (r.audioStart ? "○" : "×")
+    + " ・ soundstart " + (r.soundStart ? "○" : "×")
+    + " ・ speechstart " + (r.speechStart ? "○" : "×")
+    + " ・ 認識結果 " + r.resultCount + "件"
+    + " ・ 最後のイベント: " + r.lastEvent
+    + (r.lastError ? " ・ エラー：" + r.lastError : "");
+  $("mt-recog-text").textContent = r.resultText || "（まだ聞き取っていません）";
+  var j = mtRecogJudge();
+  $("mt-recog-verdict").textContent = j === "ok" ? "✓ 認識OK！声が文字になったよ"
+    : j === "ng" ? "今回は認識に声が届かなかったよ"
+    : (r.started && !r.ended) ? "聞き取り中…「おはようございます」と言ってね" : "";
+  $("btn-mt-recog").textContent = (r.started && !r.ended) ? "🎙️ テスト中…（とめる）" : "🎙️ テスト開始";
+  $("mt-voice-perm").textContent = "マイク許可：" + (v.perm === "granted" ? "○ 許可されているよ" : v.perm === "denied" ? "× 許可が得られなかったよ" : v.perm === "unavailable" ? "― この環境では使えないよ" : "未確認（②を開始すると確認できるよ）");
+  $("btn-mt-voice").textContent = v.running ? "🔊 確認中…（とめる）" : "🔊 レベル確認開始";
+  $("mt-summary").textContent = mtSummaryLine();
+  renderMicTestMeter();
+}
+function renderMicTestMeter(){
+  var m = $("mt-voice-meter");
+  if (m) m.style.width = Math.round(MT.voice.level * 100) + "%";
+  var n = $("mt-voice-note");
+  if (n) n.textContent = MT.voice.ok ? "声が届いているよ！その調子。" : MT.voice.running ? "声を出すとメーターが動くよ" : "「レベル確認開始」を押すと、声の大きさがここに出るよ";
+}
+function mtStopRecog(){
+  var r = MT.recogObj; MT.recogObj = null;
+  if (r){
+    r.onresult = null; r.onerror = null; r.onend = null;
+    r.onaudiostart = null; r.onsoundstart = null; r.onspeechstart = null;
+    try { r.stop(); } catch(e){}
+  }
+}
+function mtStartRecog(){
+  /* タップ直結：この関数から start() まで同期。getUserMedia は呼ばない */
+  if (MT.recogObj){ mtStopRecog(); MT.recog.ended = true; renderMicTest(); return; }
+  mtStopVoice();
+  var Ctor = getRecognitionCtor();
+  MT.recog = mtFreshRecog();
+  if (!Ctor){ MT.recog.started = true; MT.recog.ended = true; MT.recog.lastEvent = "未対応ブラウザ"; renderMicTest(); return; }
+  var st = MT.recog;
+  st.started = true; st.startedAt = Date.now();
+  var r = new Ctor();
+  MT.recogObj = r;
+  r.lang = "ja-JP";
+  r.interimResults = !IS_IOS;
+  r.continuous = false; r.maxAlternatives = 1;
+  function note(name){ st.lastEvent = name + "（開始から" + ((Date.now() - st.startedAt) / 1000).toFixed(1) + "秒）"; }
+  r.onaudiostart = function(){ st.audioStart = true; note("audiostart"); renderMicTest(); };
+  r.onsoundstart = function(){ st.soundStart = true; note("soundstart"); renderMicTest(); };
+  r.onspeechstart = function(){ st.speechStart = true; st.soundStart = true; note("speechstart"); renderMicTest(); };
+  r.onresult = function(ev){
+    st.resultCount += 1; st.soundStart = true;
+    var text = "";
+    for (var i = 0; i < ev.results.length; i++){
+      var alt = ev.results[i] && ev.results[i][0];
+      if (alt) text += alt.transcript;
+    }
+    st.resultText = text;
+    note("result");
+    renderMicTest();
+  };
+  r.onerror = function(ev){ st.lastError = (ev && ev.error) || "unknown"; note("error:" + st.lastError); renderMicTest(); };
+  r.onend = function(){
+    st.ended = true; note("end");
+    if (MT.recogObj === r) MT.recogObj = null;
+    renderMicTest();
+  };
+  try { r.start(); }
+  catch(e){ st.lastError = "start-failed"; st.ended = true; }
+  renderMicTest();
+}
+function mtStopVoice(){
+  if (MT.raf !== null){ cancelAnimationFrame(MT.raf); MT.raf = null; }
+  if (MT.stream){ MT.stream.getTracks().forEach(function(t){ t.stop(); }); MT.stream = null; }
+  if (MT.ctx){ try { MT.ctx.close(); } catch(e){} MT.ctx = null; }
+  MT.voice.running = false; MT.voice.level = 0;
+}
+function mtStartVoice(){
+  if (MT.voice.running){ mtStopVoice(); renderMicTest(); return; }
+  mtStopRecog();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ MT.voice.perm = "unavailable"; renderMicTest(); return; }
+  navigator.mediaDevices.getUserMedia({ audio:true }).then(function(stream){
+    MT.voice.perm = "granted";
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC){ stream.getTracks().forEach(function(t){ t.stop(); }); renderMicTest(); return; }
+    MT.stream = stream;
+    var ctx = new AC(); MT.ctx = ctx;
+    var src = ctx.createMediaStreamSource(stream);
+    var analyser = ctx.createAnalyser(); analyser.fftSize = 512;
+    src.connect(analyser);
+    var data = new Uint8Array(analyser.fftSize);
+    MT.voice.running = true;
+    (function tick(){
+      analyser.getByteTimeDomainData(data);
+      var sum = 0;
+      for (var i = 0; i < data.length; i++){ var v = (data[i] - 128) / 128; sum += v * v; }
+      var rms = Math.sqrt(sum / data.length);
+      MT.voice.level = Math.min(1, rms * 4);
+      if (rms > VOICE_RMS_THRESHOLD) MT.voice.ok = true;
+      renderMicTestMeter();
+      MT.raf = requestAnimationFrame(tick);
+    })();
+    renderMicTest();
+  }).catch(function(){ MT.voice.perm = "denied"; renderMicTest(); });
+}
+function openMicTest(){
+  renderMicTest();
+  showView("test");
+}
+function closeMicTest(){
+  mtStopRecog();
+  mtStopVoice();
+  renderHome();
+  showView("home");
+}
+$("menu-mictest").addEventListener("click", openMicTest);
+$("btn-test-back").addEventListener("click", closeMicTest);
+$("btn-mt-recog").addEventListener("click", mtStartRecog);
+$("btn-mt-voice").addEventListener("click", mtStartVoice);
+$("btn-mt-copy").addEventListener("click", function(){
+  var text = mtDiagText();
+  var note = $("mt-copy-note");
+  function fallback(){
+    var ta = $("mt-diag-text");
+    ta.value = text;
+    ta.classList.remove("hidden");
+    ta.focus();
+    try { ta.select(); } catch(e){}
+    note.textContent = "コピーできなかったので、テキストを表示したよ。長押しで選んでコピーしてね。";
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(function(){
+      note.textContent = "コピーしたよ。そのまま貼り付けて送れるよ。";
+    }, fallback);
+  } else fallback();
+});
+
+/* ================================================================
+   練習履歴のリセット
+   消すのは localStorage の履歴・苦手な音のもと・認識判定だけ。
+   録音（IndexedDB）は消さない。自分の文は選択制（既定は残す）。
+   ================================================================ */
+var resetDeleteCustoms = false;
+function performHistoryReset(deleteCustoms){
+  try { localStorage.removeItem(LS_H); } catch(e){}
+  try { localStorage.removeItem(LS_VERDICT); } catch(e){}
+  if (deleteCustoms){ try { localStorage.removeItem(LS_C); } catch(e){} }
+}
+$("btn-reset-open").addEventListener("click", function(){
+  $("reset-done").classList.add("hidden");
+  $("reset-panel").classList.toggle("hidden");
+});
+$("reset-keep-custom").addEventListener("click", function(){
+  resetDeleteCustoms = false;
+  $("reset-keep-custom").classList.add("selected");
+  $("reset-del-custom").classList.remove("selected");
+});
+$("reset-del-custom").addEventListener("click", function(){
+  resetDeleteCustoms = true;
+  $("reset-del-custom").classList.add("selected");
+  $("reset-keep-custom").classList.remove("selected");
+});
+$("btn-reset-cancel").addEventListener("click", function(){
+  $("reset-panel").classList.add("hidden");
+});
+$("btn-reset-do").addEventListener("click", function(){
+  performHistoryReset(resetDeleteCustoms);
+  customs = loadJSON(LS_C, []);
+  $("reset-panel").classList.add("hidden");
+  $("reset-done").classList.remove("hidden");
+  renderHome();
+});
+
+/* ================================================================
    ホーム
    ================================================================ */
 var customs = loadJSON(LS_C, []);
 var pickerOpen = { vowel:false, slow:false, ra:false };
 var customError = "";
 var confirmDeleteRecId = null;
+var recBuffers = {}; /* 録音一覧の再生用データ（id → ArrayBuffer） */
 
 function computeStats(history){
   var tk = todayKey();
@@ -1762,18 +2187,24 @@ function renderRecordings(){
     }
     var firstId = recs[0].id;
     var disp = recs.slice().reverse(); /* 表示は新しい順 */
+    recBuffers = {};
     list.innerHTML = disp.map(function(r){
-      var blob = new Blob([r.data], { type: r.mimeType || "audio/mp4" });
-      var url = URL.createObjectURL(blob);
+      recBuffers[r.id] = r.data; /* 再生用に音声データを保持（Web Audioで再生） */
       var badge = r.id === firstId ? '<span class="px-chip first-badge">はじめての録音</span>' : "";
       var del = confirmDeleteRecId === r.id
         ? '<span style="display:inline-flex; align-items:center; gap:8px"><span style="font-size:.85rem; font-weight:700; color:var(--done)">本当に削除する？</span><button type="button" class="px-btn" data-rec-del-yes="' + r.id + '" style="background:var(--done); color:#fff; font-size:.85rem; padding:6px 12px">削除する</button><button type="button" class="link-btn" data-rec-del-no="1">やめる</button></span>'
         : '<button type="button" class="link-btn" data-rec-del="' + r.id + '">🗑 削除</button>';
-      return '<div class="px-card-flat rec-item"><div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px"><span style="font-weight:900; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">' + esc(r.label) + "</span>" + badge + '</div><p class="font-pixel" style="font-size:.72rem; color:var(--dim)">' + esc(r.day) + '</p><audio controls src="' + url + '" preload="metadata">録音を再生できませんでした</audio><div style="display:flex; justify-content:flex-end; margin-top:4px">' + del + "</div></div>";
+      return '<div class="px-card-flat rec-item"><div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px"><span style="font-weight:900; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">' + esc(r.label) + "</span>" + badge + '</div><p class="font-pixel" style="font-size:.72rem; color:var(--dim)">' + esc(r.day) + '</p><div style="margin-top:8px"><button type="button" class="px-btn" data-rec-play="' + r.id + '" style="font-size:.9rem; padding:8px 16px">▶ 再生する</button></div><div style="display:flex; justify-content:flex-end; margin-top:4px">' + del + "</div></div>";
     }).join("");
   });
 }
 document.addEventListener("click", function(e){
+  var play = e.target.closest("[data-rec-play]");
+  if (play){
+    var buf = recBuffers[Number(play.getAttribute("data-rec-play"))];
+    if (buf) playWithWebAudio(buf, play);
+    return;
+  }
   var yes = e.target.closest("[data-rec-del-yes]");
   if (yes){
     idbDelete(Number(yes.getAttribute("data-rec-del-yes"))).then(function(){

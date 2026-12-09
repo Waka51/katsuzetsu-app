@@ -64,8 +64,17 @@
 
         <div class="px-card-flat" style="margin-top:14px; padding:12px 16px; background:var(--guide-soft)">
           <p class="font-pixel" style="font-size:.85rem; color:var(--teal-deep)">🎙️ 音声認識のテスト方法</p>
-          <p style="font-size:.88rem; margin-top:4px">タブを閉じて開き直し、最初にマイクボタンを押して「おはようございます」と普通に言ってみてね。声で進むモードや録音を使ったあとは、ページを再読み込みしてから試すと確実だよ。iPhoneの音声入力の言語が日本語になっているかも確認してね（設定 → 一般 → キーボード → 音声入力）。</p>
+          <p style="font-size:.88rem; margin-top:4px">タブを閉じて開き直し、最初にマイクボタンを押して「おはようございます」と普通に言ってみてね。先に声で進むモードや録音の再生を使うと、音の仕組みが競合して認識に声が届かなくなることがあるよ。声で進むモードや録音の再生を使ったあとは、タブを閉じて開き直してから、最初に認識を試すと確実だよ。声で進むモードを先に始めてしまうと、そのあとは認識のテストにならないので気をつけてね。iPhoneの音声入力の言語が日本語になっているかも確認してね（設定 → 一般 → キーボード → 音声入力）。</p>
+          <p style="font-size:.88rem; margin-top:6px">認識が使えないときは、練習画面の「音声入力モード」も試してみてね。入力欄をタップして、キーボードのマイクボタンを押して話すと、入力された文字に合わせて進むよ。キーボードの音声入力（OSの機能）を使うので、このモードはマイクの許可がいらないよ。</p>
         </div>
+
+        <button type="button" class="px-btn teal menu-btn" id="menu-mictest">
+          <span>
+            <span class="t1 font-pixel">🎙️ マイクテスト</span>
+            <span class="t2">認識テスト → 声レベルテストの順にチェックして、結果をコピーして送れるよ</span>
+          </span>
+          <span class="arrow">›</span>
+        </button>
 
         <section class="block" aria-label="練習メニュー">
           <h2 class="font-pixel">練習メニュー</h2>
@@ -105,6 +114,25 @@
           <div id="recordings-list" style="display:flex; flex-direction:column; gap:10px; margin-top:12px"></div>
         </section>
 
+        <section class="block" aria-label="練習履歴のリセット">
+          <button type="button" class="px-btn" id="btn-reset-open" style="width:100%">🗑 練習履歴をリセット</button>
+          <div class="px-card-flat hidden" id="reset-panel" style="margin-top:10px; padding:14px 16px">
+            <p style="font-weight:900">本当にリセットする？</p>
+            <p style="font-size:.9rem; margin-top:4px">今日の回数・連続日数・苦手な音・過去の記録が消えます。元に戻せません。</p>
+            <p style="font-size:.9rem; margin-top:4px">録音は消えません（録音は上の「録音ききくらべ」から1つずつ削除できます）。</p>
+            <p class="font-pixel" style="font-size:.85rem; color:var(--dim); margin-top:12px">自分の文（追加した文）の扱い</p>
+            <div class="seg3" style="grid-template-columns:1fr 1fr" role="group" aria-label="自分の文の扱い">
+              <button type="button" class="px-btn selected" id="reset-keep-custom">残す</button>
+              <button type="button" class="px-btn" id="reset-del-custom">消す</button>
+            </div>
+            <div style="display:flex; gap:8px; margin-top:14px">
+              <button type="button" class="px-btn" id="btn-reset-cancel" style="flex:1">やめる</button>
+              <button type="button" class="px-btn" id="btn-reset-do" style="flex:1; background:var(--done); color:#fff">リセットする</button>
+            </div>
+          </div>
+          <p class="hidden" id="reset-done" style="margin-top:10px; font-weight:700; color:var(--teal-deep)">リセットしたよ。今日の回数・連続日数・苦手な音が初期状態に戻ったよ。</p>
+        </section>
+
         <figure class="px-card banner-fig">
           <img class="pixelated" src="./pixel-banner.webp" alt="虹と雲と海のピクセルアート" />
         </figure>
@@ -135,6 +163,8 @@
 
         <!-- stage -->
         <div id="stage-area">
+          <div class="notice-box px-card-flat hidden" id="verdict-banner" style="margin-top:0; margin-bottom:12px">前回は認識が使えませんでした。もう一度試す場合はこちら。下の「音声認識をもう一度試す」ボタンで判定を消せるよ。消したあとマイクボタンを押すと、最初から認識を試せるよ（声モードを先に始めると認識のテストにならないよ）。</div>
+
           <div id="p-header"></div>
 
           <div class="px-card target-card">
@@ -179,12 +209,23 @@
             </div>
           </div>
 
+          <div class="dict-ctl hidden" id="dict-ctl">
+            <p class="dict-guide">入力欄をタップして、キーボードのマイクボタンを押して話してね。言い終わったら「完了」を押してね。入力された文字に合わせて進むよ。<strong>このモードはマイクの許可はいらないよ</strong>（キーボードの音声入力を使うから）。</p>
+            <textarea id="dict-input" class="px-inset" rows="3" placeholder="ここに音声入力した文字が出るよ" aria-label="音声入力の入力欄"></textarea>
+            <div class="dict-btns">
+              <button type="button" class="px-btn" id="btn-dict-clear" style="font-size:.9rem; padding:8px 16px">入力を消す</button>
+              <span class="dict-note">消しても、進んだところは戻らないよ</span>
+            </div>
+          </div>
+
           <div class="px-card-flat recog-box hidden" id="recog-box">
             <span class="rb-t font-pixel">認識結果</span>
             <div class="rb-b" id="recog-text">（まだ聞き取っていません）</div>
           </div>
 
           <div class="notice-box px-card-flat hidden" id="notice-box"></div>
+
+          <button type="button" class="px-btn teal big hidden" id="btn-retry-recog-big" style="margin-top:12px; width:100%">🎙️ 音声認識をもう一度試す</button>
 
           <div class="controls">
             <button type="button" class="px-btn accent big" id="btn-mic">🎤 マイクをはじめる</button>
@@ -195,6 +236,7 @@
             </div>
             <div class="mode-links">
               <button type="button" class="link-btn hidden" id="link-to-voice">声で進むモードに切り替える</button>
+              <button type="button" class="link-btn hidden" id="link-to-dict">⌨️ 音声入力モードに切り替える</button>
               <button type="button" class="link-btn hidden" id="link-retry-recog">音声認識をもう一度試す</button>
               <button type="button" class="link-btn hidden" id="link-to-tap">マイクなし（タップだけ）で練習する</button>
               <button type="button" class="link-btn hidden" id="btn-reload-page">🔄 ページを再読み込みして認識を試す</button>
@@ -207,6 +249,47 @@
 
         <!-- complete -->
         <div id="complete-area" class="hidden"></div>
+      </section>
+
+      <!-- ================= MIC TEST ================= -->
+      <section id="view-test" class="hidden">
+        <div class="p-top">
+          <button type="button" class="link-btn" id="btn-test-back">‹ ホームへ</button>
+          <span class="px-chip font-pixel" style="background:var(--surface); font-size:.85rem; color:var(--dim)">マイクテスト</span>
+        </div>
+
+        <div class="px-card-flat" style="padding:12px 16px; background:var(--lav); font-size:.9rem; line-height:1.7">
+          テストはタブを開き直して最初に行うと正確だよ。声モードや録音再生を先に使うと認識テストが失敗することがあるよ。①→②の順番で試してね。テスト結果は練習履歴には記録されないよ。
+        </div>
+
+        <div class="px-card" style="margin-top:14px; padding:16px">
+          <p class="font-pixel" style="font-size:1.05rem">① 認識テスト（最初に行う）</p>
+          <p style="font-size:.9rem; margin-top:4px">「テスト開始」を押したら、「おはようございます」と言ってね。</p>
+          <button type="button" class="px-btn accent big" id="btn-mt-recog" style="margin-top:10px">🎙️ テスト開始</button>
+          <p class="diag font-pixel" id="mt-recog-status" style="text-align:left">まだ開始していないよ</p>
+          <div class="px-card-flat recog-box" style="margin-top:10px">
+            <span class="rb-t font-pixel">認識結果</span>
+            <div class="rb-b" id="mt-recog-text">（まだ聞き取っていません）</div>
+          </div>
+          <p id="mt-recog-verdict" style="font-weight:900; margin-top:10px"></p>
+        </div>
+
+        <div class="px-card" style="margin-top:14px; padding:16px">
+          <p class="font-pixel" style="font-size:1.05rem">② 声レベルテスト（認識テストの後に行う）</p>
+          <p style="font-size:.9rem; margin-top:4px">「レベル確認開始」を押したら、「あー」と声を出してね。</p>
+          <button type="button" class="px-btn big" id="btn-mt-voice" style="margin-top:10px">🔊 レベル確認開始</button>
+          <p id="mt-voice-perm" style="font-size:.9rem; margin-top:10px">マイク許可：未確認（②を開始すると確認できるよ）</p>
+          <div class="hp-track" style="margin-top:8px"><div class="hp-fill" id="mt-voice-meter"></div><div class="hp-segs"></div></div>
+          <p id="mt-voice-note" style="font-size:.85rem; color:var(--dim); margin-top:6px">「レベル確認開始」を押すと、声の大きさがここに出るよ</p>
+        </div>
+
+        <div class="px-card" style="margin-top:14px; padding:16px">
+          <p class="font-pixel" style="font-size:1.05rem">③ 判定まとめ</p>
+          <p id="mt-summary" style="font-weight:700; margin-top:6px">まだテストしていないよ。①から順番に試してね。</p>
+          <button type="button" class="px-btn" id="btn-mt-copy" style="margin-top:10px">📋 診断テキストをコピー</button>
+          <p id="mt-copy-note" style="font-size:.8rem; color:var(--dim); margin-top:6px"></p>
+          <textarea id="mt-diag-text" class="px-inset hidden" rows="7" readonly style="width:100%; margin-top:8px; font-family:inherit; font-size:.8rem; line-height:1.6; padding:10px 12px" aria-label="診断テキスト"></textarea>
+        </div>
       </section>
     </main>
 
