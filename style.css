@@ -212,19 +212,12 @@
       .badge-mode{ background:var(--lav); color:var(--lav-text); font-size:.85rem; }
       .badge-live{ background:var(--current-bg); color:var(--done); font-size:.85rem; display:inline-flex; align-items:center; gap:6px; }
       .diag{ text-align:center; font-size:.72rem; color:var(--dim); margin-top:8px; line-height:1.7; overflow-wrap:anywhere; }
-      .check-panel{ margin-top:12px; padding:12px 16px; background:var(--guide-soft); }
-      .check-panel .cp-t{ font-size:.85rem; color:var(--teal-deep); }
       .notice-box{ margin-top:12px; padding:12px 16px; background:var(--lav); font-size:.9rem; line-height:1.7; }
       .recog-box{ margin-top:12px; padding:8px 16px 12px; min-height:52px; }
       .recog-box .rb-t{ font-size:.72rem; color:var(--dim); }
       .recog-box .rb-b{ font-size:1rem; }
       .voice-ctl{ margin-top:12px; }
       .voice-ctl .vc-note{ text-align:center; font-size:.72rem; color:var(--dim); margin-top:4px; }
-      .dict-ctl{ margin-top:12px; }
-      .dict-ctl .dict-guide{ font-size:.9rem; line-height:1.7; }
-      .dict-ctl textarea{ width:100%; font-family:inherit; font-size:1.15rem; line-height:1.6; padding:12px 14px; margin-top:8px; resize:vertical; }
-      .dict-btns{ display:flex; align-items:center; gap:10px; margin-top:8px; }
-      .dict-note{ font-size:.72rem; color:var(--dim); }
       .controls{ margin-top:20px; display:flex; flex-direction:column; gap:12px; }
       .controls .row3{ display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
       .controls .row3 .px-btn{ font-size:.85rem; padding:10px 4px; }
