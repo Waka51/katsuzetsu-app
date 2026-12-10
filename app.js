@@ -135,15 +135,53 @@ function drillExercise(text){
   }
   return makeExercise(units, []);
 }
+/* 漢字混じりの認識結果から読みを取り出すための最小辞書（課題文・日常の挨拶に出る漢字が中心）。
+   辞書にない漢字は落とすが、残りのかなだけでも照合は続ける。 */
+var KANJI_READINGS = {
+  "早":"はや","有":"あ","難":"な","助":"たす","自":"じ","爆":"ばく","少":"しょう","年":"ねん","花":"はな","子":"こ",
+  "明":"あか","日":"ひ","今":"いま","天":"てん","気":"き","私":"わたし","僕":"ぼく","学":"がく","校":"こう","先":"せん","生":"せい",
+  "猫":"ねこ","犬":"いぬ","赤":"あか","青":"あお","白":"しろ","黒":"くろ","雨":"あめ","雪":"ゆき","春":"はる","夏":"なつ","秋":"あき","冬":"ふゆ",
+  "山":"やま","川":"かわ","海":"うみ","空":"そら","電":"でん","車":"しゃ","本":"ほん","語":"ご","時":"じ","分":"ふん","秒":"びょう",
+  "人":"ひと","男":"おとこ","女":"おんな","友":"とも","達":"だち","家":"いえ","族":"ぞく","父":"ちち","母":"はは","兄":"あに","姉":"あね","弟":"おとうと","妹":"いもうと",
+  "食":"た","飲":"の","行":"い","来":"く","見":"み","聞":"き","話":"はな","読":"よ","書":"か","買":"か","売":"う","作":"つく",
+  "大":"おお","小":"ちい","新":"あたら","古":"ふる","高":"たか","安":"やす","長":"なが","短":"みじか","多":"おお","少":"すく",
+  "曜":"よう","月":"げつ","火":"か","水":"すい","木":"もく","金":"きん","土":"ど","週":"しゅう","毎":"まい","何":"なに",
+  "語":"ご","勉":"べん","強":"きょう","練":"れん","習":"しゅう","声":"こえ","音":"おと","歌":"うた","楽":"がく"
+};
 function transcriptToMorae(raw){
   var hiragana = kataToHira(String(raw));
-  var kanaOnly = hiragana.replace(/[^ぁ-ゖー]/g, "");
-  if (!kanaOnly) return [];
-  return splitMorae(kanaOnly);
+  var expanded = "";
+  for (var i = 0; i < hiragana.length; i++){
+    var ch = hiragana.charAt(i);
+    if (/[ぁ-ゖー]/.test(ch)) expanded += ch;
+    else if (KANJI_READINGS[ch]) expanded += KANJI_READINGS[ch];
+    /* 辞書にない漢字・英数字・記号は落とす（前後のかなで照合を続ける） */
+  }
+  if (!expanded) return [];
+  return splitMorae(expanded);
 }
-/* 認識マッチング：1モーラとばし許容、自動通過モーラはブロックしない */
+/* 聞き取りモーラ列 → 母音モーラ列（母音ステップ用）。
+   漢字・単語・かな混じりの認識結果でも、各モーラの母音だけを取り出して課題の母音列と比べられるようにする。 */
+function heardToVowelMorae(morae){
+  if (!morae || !morae.length) return [];
+  return toVowelMorae(morae.slice());
+}
+/* 認識マッチング（緩和版）：
+   - 現在位置から先2モーラまでのスキップを許容（聞き落とし・単語化でモーラが飛んでも止まらない）
+   - 1モーラの母音不一致を許容：次のモーラで同期が取れる場合、そのモーラは「許容で進んだ」として進める
+     （例：課題「お」に対して聞き取り「う」でも、続きが合えば進む）。子音が同じ誤り（か↔が等）と末尾の不一致も許容。
+   - 自動通過モーラはブロックしない。
+   戻り値の tolerated は「許容で進んだモーラ」のインデックス（薄い色で表示する。苦手な音には記録しない）。 */
 function matchProgress(target, heard, autoPass, base){
-  var ti = base, hi = 0, skipped = [];
+  var ti = base, hi = 0, skipped = [], tolerated = [];
+  function nextNonAuto(from){
+    var out = [], idx = from;
+    while (idx < target.length && out.length < 3){
+      if (!autoPass[target[idx]]) out.push(idx);
+      idx++;
+    }
+    return out;
+  }
   while (ti < target.length){
     var current = target[ti];
     if (current === undefined) break;
@@ -151,13 +189,40 @@ function matchProgress(target, heard, autoPass, base){
     if (hi >= heard.length) break;
     var heardNow = heard[hi];
     if (heardNow === current){ ti++; hi++; continue; }
-    var probe = ti + 1;
-    while (probe < target.length && autoPass[target[probe]]) probe++;
-    var afterNext = target[probe];
-    if (afterNext !== undefined && heardNow === afterNext){ skipped.push(ti); ti = probe + 1; hi++; continue; }
+    var nexts = nextNonAuto(ti + 1);
+    /* 先1〜2モーラへのスキップ */
+    var skipHit = -1;
+    for (var s = 0; s < Math.min(2, nexts.length); s++){
+      if (heardNow === target[nexts[s]]){ skipHit = s; break; }
+    }
+    if (skipHit >= 0){
+      skipped.push(ti); tolerated.push(ti);
+      for (var s2 = 0; s2 < skipHit; s2++){ skipped.push(nexts[s2]); tolerated.push(nexts[s2]); }
+      ti = nexts[skipHit] + 1; hi++; continue;
+    }
+    /* 1モーラの不一致許容：次の聞き取りが次の課題モーラと合えば同期できているので、現在モーラは許容で進める */
+    if (nexts.length > 0 && hi + 1 < heard.length && heard[hi + 1] === target[nexts[0]]){
+      tolerated.push(ti); ti++; hi++; continue;
+    }
+    /* 子音の系統が同じ誤り（か↔き の母音違い、か↔が の濁点違い 等）は許容で進める */
+    var rH = romajiOf(heardNow), rC = romajiOf(current);
+    function baseCons(r){
+      var c = r.replace(/^(sh|ch|ts)/, function(m){ return m === "ts" ? "t" : m; }).charAt(0);
+      if (c === "g") return "k"; if (c === "z" || c === "j") return "s";
+      if (c === "d") return "t"; if (c === "b" || c === "p") return "h";
+      return c;
+    }
+    if (rH && rC && rH.length > 1 && rC.length > 1 && rH !== rC && baseCons(rH) === baseCons(rC)){
+      tolerated.push(ti); ti++; hi++; continue;
+    }
+    /* 末尾モーラの不一致は許容で進める（残りがこの1モーラだけのとき） */
+    if (nexts.length === 0 && hi === heard.length - 1){
+      tolerated.push(ti); ti++; hi++; continue;
+    }
+    /* どれにも合わない聞き取りモーラは読み捨てて次を試す（止まらない） */
     hi++;
   }
-  return { matched: ti, skipped: skipped };
+  return { matched: ti, skipped: skipped, tolerated: tolerated };
 }
 function isHiraganaText(text){ return /^[ぁ-ゖー\s、。，．！？!?]+$/.test(text); }
 function vowelStringOf(text){ return toVowelMorae(splitMorae(cleanText(text))).join(""); }
@@ -294,10 +359,12 @@ function createEngine(){
   var E = {
     mode: "tap", phase: "idle", active: false,
     heardText: "", heardMorae: [],
+    sessionText: "", sessionMorae: [],
+    lastVoiceAt: 0,
     level: 0, voiceOn: false, notice: null,
     recognitionUnavailable: false,
     diagnostics: freshDiag(),
-    onState: null, onLevel: null, onHeard: null
+    onState: null, onLevel: null, onHeard: null, onSessionStart: null
   };
   function freshDiag(){
     return { micPermission:"unknown", audioStart:false, soundStart:false, resultCount:0, lastError:null, lastEvent:"―" };
@@ -351,6 +418,7 @@ function createEngine(){
         if (rms > VOICE_RMS_THRESHOLD){
           if (aboveSince === null) aboveSince = now;
           lastAboveAt = now;
+          E.lastVoiceAt = now;
           if (!E.voiceOn){ E.voiceOn = true; emit(); }
         } else if (now - lastAboveAt > VOICE_OFF_HYSTERESIS_MS){
           aboveSince = null;
@@ -413,6 +481,9 @@ function createEngine(){
     }
     var r = new Ctor();
     recog = r;
+    /* このセッション単独の聞き取りはリセットし、確定済み進捗の続きから照合できるように通知する */
+    E.sessionMorae = []; E.sessionText = "";
+    if (E.onSessionStart){ try { E.onSessionStart(); } catch(e){} }
     r.lang = "ja-JP";
     /* デスクトップChrome標準：途中結果（interim）もマッチングに使う */
     r.interimResults = true;
@@ -423,15 +494,18 @@ function createEngine(){
       noteEvent("audiostart");
       patchDiag({ audioStart:true, micPermission:"granted" });
     };
-    r.onsoundstart = function(){ gotSound = true; noteEvent("soundstart"); patchDiag({ soundStart:true }); };
+    r.onsoundstart = function(){ gotSound = true; E.lastVoiceAt = Date.now(); noteEvent("soundstart"); patchDiag({ soundStart:true }); };
     r.onspeechstart = function(){
       gotSound = true;
+      E.lastVoiceAt = Date.now();
       noteEvent("speechstart");
       patchDiag({ soundStart:true });
     };
     r.onresult = function(ev){
-      /* interim / final どちらでもマッチングする。全結果を集約して即座に onHeard へ渡す */
+      /* interim / final どちらでもマッチングする。全結果を集約して即座に onHeard へ渡す。
+         途中結果で進んだ分は App 側で即座に確定され、セッションが終わっても戻らない。 */
       gotSound = true; gotResult = true; errorCount = 0; instantEndCount = 0;
+      E.lastVoiceAt = Date.now();
       noteEvent("result");
       E.diagnostics.resultCount += 1;
       var text = "";
@@ -441,6 +515,8 @@ function createEngine(){
       }
       var full = transcriptToMorae(text);
       lastFullMorae = full;
+      E.sessionText = text;
+      E.sessionMorae = full.slice();
       E.heardText = committedText + text;
       E.heardMorae = committedMorae.concat(full);
       emit();
@@ -485,9 +561,12 @@ function createEngine(){
     sessionStartAt = Date.now();
     wantActive = true;
     if (!getRecognitionCtor()){ E.recognitionUnavailable = true; emit(); startVoice(); return; }
-    /* 声モニターが動いていれば止めてから認識を始める */
-    stopMonitor();
     startRecognition(false);
+    /* 声レベルモニターは認識と並行して動かす（停滞アシストの声検出用）。
+       認識開始の前提条件にはせず、失敗しても認識はそのまま続ける。 */
+    setTimeout(function(){
+      if (wantActive && E.mode === "recognition" && !stream) ensureMonitor();
+    }, 350);
   };
   E.stop = function(){
     wantActive = false;
@@ -498,6 +577,7 @@ function createEngine(){
   E.restartListening = function(){
     committedMorae = []; committedText = ""; lastFullMorae = [];
     E.heardText = ""; E.heardMorae = [];
+    E.sessionText = ""; E.sessionMorae = [];
     errorCount = 0; emit();
   };
   E.switchToVoice = function(){
@@ -507,6 +587,7 @@ function createEngine(){
     stopMonitor();
     committedMorae = []; committedText = ""; lastFullMorae = [];
     E.heardText = ""; E.heardMorae = [];
+    E.sessionText = ""; E.sessionMorae = [];
     emit();
     startVoice();
   };
@@ -551,6 +632,10 @@ var App = {
   started: false, startTime: null, elapsed: 0,
   guideIndex: 0, base: 0, completed: false, lastVowel: null,
   voicePace: "normal", lastVoiceAdvance: 0,
+  /* 認識の確定進捗・許容・アシスト */
+  sessionStartProgress: 0, tolerated: {},
+  lastProgressAt: 0, lastVoiceAt: 0, lastResultCount: 0,
+  assistActive: false, lastAssistAt: 0, assistCooldownUntil: 0,
   timers: []
 };
 function stageTimer(fn, ms){ var id = setInterval(fn, ms); App.timers.push(id); return id; }
@@ -641,11 +726,19 @@ function setupStage(){
   App.started = false; App.startTime = null; App.elapsed = 0;
   App.guideIndex = 0; App.base = 0; App.completed = false; App.lastVowel = null;
   App.lastVoiceAdvance = 0;
+  App.sessionStartProgress = 0; App.tolerated = {};
+  App.lastProgressAt = Date.now(); App.lastVoiceAt = 0; App.lastResultCount = 0;
+  App.assistActive = false; App.lastAssistAt = 0; App.assistCooldownUntil = 0;
   App.engine = createEngine();
   var E = App.engine;
   E.onState = renderEngineUI;
   E.onLevel = renderMeters;
   E.onHeard = onHeard;
+  /* セッション開始（自動再開含む）のたびに、その時点の確定進捗を続きの起点にする */
+  E.onSessionStart = function(){
+    App.sessionStartProgress = App.progress;
+    App.lastProgressAt = Date.now();
+  };
   renderHeader();
   applyProgress(0);
   renderTarget();
@@ -668,6 +761,8 @@ function setupStage(){
     renderTarget();
     checkComplete();
   }, 160);
+  /* 停滞アシスト（本体は assistTick） */
+  stageTimer(assistTick, 200);
   /* カラオケガイド（遅読み・ら付け） */
   var gp = guidePaceMs();
   if (gp !== null){
@@ -701,14 +796,83 @@ function applyProgress(desired){
   if (next <= App.progress) return;
   App.progress = next;
 }
+function assistTick(){
+  var E = App.engine;
+
+    if (!E || E.mode !== "recognition" || App.completed) { if (App.assistActive){ App.assistActive = false; renderAssist(); } return; }
+    var now = Date.now();
+    if (E.lastVoiceAt && E.lastVoiceAt > App.lastVoiceAt) App.lastVoiceAt = E.lastVoiceAt;
+    if (E.voiceOn) App.lastVoiceAt = now;
+    if (E.diagnostics.resultCount !== App.lastResultCount){
+      App.lastResultCount = E.diagnostics.resultCount;
+      App.lastVoiceAt = now;
+    }
+    if (!E.active){ if (App.assistActive){ App.assistActive = false; renderAssist(); } return; }
+    if (!App.assistActive){
+      if (now >= App.assistCooldownUntil && App.lastProgressAt && now - App.lastProgressAt >= 6000
+          && App.lastVoiceAt > App.lastProgressAt){
+        App.assistActive = true;
+        App.lastAssistAt = now;
+        renderAssist();
+      }
+      return;
+    }
+    /* アシスト中：声が2.5秒以上途切れたら止める（停滞タイマーも仕切り直して、声なしで再発動しないようにする） */
+    if (!E.voiceOn && now - App.lastVoiceAt > 2500){
+      App.assistActive = false;
+      App.lastProgressAt = now;
+      renderAssist();
+      return;
+    }
+    if (now - App.lastAssistAt >= 800){
+      App.lastAssistAt = now;
+      beginTimer();
+      var before = App.progress;
+      applyProgress(App.progress + 1);
+      if (App.progress === before) App.progress = Math.min(App.progress + 1, App.exercise.flat.length);
+      for (var ai = before; ai < App.progress; ai++) App.tolerated[ai] = true;
+      renderTarget();
+      checkComplete();
+    }
+}
+function renderAssist(){
+  var el = $("assist-note");
+  if (el) el.classList.toggle("hidden", !App.assistActive);
+}
 function onHeard(){
   var E = App.engine;
   if (!E || E.mode !== "recognition" || App.completed) return;
-  if (!E.heardMorae.length) return;
-  var res = matchProgress(App.exercise.flat, E.heardMorae, App.exercise.autoPass, App.base);
-  if (res.matched > App.progress){
+  var now = Date.now();
+  App.lastVoiceAt = now;
+  if (E.diagnostics) App.lastResultCount = E.diagnostics.resultCount;
+  /* 認識結果が来たら停滞アシストは通常照合に戻る（再発動まで6秒の猶予） */
+  if (App.assistActive){
+    App.assistActive = false;
+    App.assistCooldownUntil = now + 6000;
+    renderAssist();
+  }
+  if (!E.heardMorae.length && !(E.sessionMorae && E.sessionMorae.length)) return;
+  var target = App.exercise.flat, autoPass = App.exercise.autoPass;
+  var isVowelStep = App.job && App.job.mode === "vowel" && !App.job.warmup && App.step === 1;
+  var candidates = [];
+  /* A: 累積の聞き取りを起点（base）から照合 */
+  candidates.push(matchProgress(target, E.heardMorae, autoPass, App.base));
+  if (isVowelStep) candidates.push(matchProgress(target, heardToVowelMorae(E.heardMorae), autoPass, App.base));
+  /* B: このセッション単独の聞き取りを、セッション開始時点の確定進捗の続きから照合
+        （セッションが終わって再開しても、確定済み進捗は戻らない） */
+  if (E.sessionMorae && E.sessionMorae.length){
+    candidates.push(matchProgress(target, E.sessionMorae, autoPass, App.sessionStartProgress));
+    if (isVowelStep) candidates.push(matchProgress(target, heardToVowelMorae(E.sessionMorae), autoPass, App.sessionStartProgress));
+  }
+  var best = null;
+  candidates.forEach(function(c){ if (!best || c.matched > best.matched) best = c; });
+  if (best && best.matched > App.progress){
     beginTimer();
-    App.progress = res.matched;
+    /* 途中結果で進んだ分は即座に確定する（App.progress は単調増加で、再開後も戻らない） */
+    (best.tolerated || []).forEach(function(idx){ App.tolerated[idx] = true; });
+    (best.skipped || []).forEach(function(idx){ App.tolerated[idx] = true; });
+    App.progress = best.matched;
+    App.lastProgressAt = now;
     renderTarget();
     checkComplete();
   }
@@ -755,6 +919,11 @@ function backOne(){
     if (m !== undefined && !App.skipped.some(function(s){ return App.exercise.flat[s] === m; })) delete App.weak[m];
   }
   App.base = target;
+  App.sessionStartProgress = target;
+  delete App.tolerated[target];
+  App.lastProgressAt = Date.now();
+  App.assistActive = false;
+  renderAssist();
   if (App.engine) App.engine.restartListening();
   renderTarget();
 }
@@ -834,6 +1003,7 @@ function restartGuideTimer(){
     renderTarget();
     checkComplete();
   }, 160);
+  stageTimer(assistTick, 200);
   var gp = guidePaceMs();
   if (gp !== null){
     stageTimer(function(){
@@ -860,12 +1030,13 @@ function renderTarget(){
       html += '<span class="unit' + (isGuide ? " guide" : "") + '">';
       unit.morae.forEach(function(_m, ci){
         var idx = start + ci;
-        var cls = idx < progress ? "ch done" : idx === progress ? "ch char-current" : "ch todo";
+        var cls = idx < progress ? (App.tolerated[idx] ? "ch tolerated" : "ch done") : idx === progress ? "ch char-current" : "ch todo";
         html += '<span class="' + cls + '">' + esc(unit.display.charAt(ci)) + "</span>";
       });
       html += "</span>";
     } else {
-      var cls2 = isDone ? "unit done" : isCurrent ? "unit char-current" : isGuide ? "unit guide" : "unit todo";
+      var unitTolerated = isDone && unit.morae.some(function(_m2, ci2){ return App.tolerated[start + ci2]; });
+      var cls2 = isDone ? (unitTolerated ? "unit tolerated" : "unit done") : isCurrent ? "unit char-current" : isGuide ? "unit guide" : "unit todo";
       html += '<span class="' + cls2 + '">' + esc(unit.display);
       if (pauseMarks && unit.morae.length === 0) html += '<span class="pause-mark font-pixel">◯</span>';
       html += "</span>";
@@ -942,9 +1113,10 @@ function renderEngineUI(){
   var snActive = E.mode === "recognition" && E.active;
   sn.classList.toggle("hidden", !snActive);
   if (snActive) sn.textContent = E.heardMorae.length > 0 ? "🎙️ 聞き取れてるよ！そのまま続けてね" : "🎙️ 今だよ、話してね！";
-  /* 認識結果 */
+  /* 認識テキスト：練習画面に常時「聞き取り中: ○○」と表示する */
   $("recog-box").classList.toggle("hidden", E.mode !== "recognition");
-  if (E.mode === "recognition") $("recog-text").textContent = E.heardText || "（まだ聞き取っていません）";
+  if (E.mode === "recognition") $("recog-text").textContent = "聞き取り中: " + (E.heardText || "（まだ聞き取っていません）");
+  renderAssist();
   /* お知らせ */
   var nb = $("notice-box");
   nb.classList.toggle("hidden", !E.notice);
@@ -1265,8 +1437,8 @@ $("btn-quit").addEventListener("click", goHome);
 $("btn-mic").addEventListener("click", function(){
   var E = App.engine;
   if (!E || App.done) return;
-  if (E.active){ E.stop(); }
-  else { App.base = App.progress; beginTimer(); E.start(); }
+  if (E.active){ E.stop(); App.assistActive = false; renderAssist(); }
+  else { App.base = App.progress; App.sessionStartProgress = App.progress; App.lastProgressAt = Date.now(); App.assistCooldownUntil = 0; beginTimer(); E.start(); }
 });
 $("btn-tapnext").addEventListener("click", advanceOne);
 $("btn-skip1").addEventListener("click", skipOne);

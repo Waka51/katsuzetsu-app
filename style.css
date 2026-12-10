@@ -198,6 +198,8 @@
       .target .unit.guide{ background:var(--guide-soft); opacity:.85; }
       .target .ch.done{ color:var(--done); font-weight:900; }
       .target .ch.todo{ opacity:.5; }
+      .target .unit.tolerated{ color:var(--done); opacity:.5; font-weight:700; }
+      .target .ch.tolerated{ color:var(--done); opacity:.5; font-weight:700; }
       .target .pause-mark{ font-size:13px; vertical-align:super; color:var(--teal-deep); margin:0 2px; }
       .prog-meta{ text-align:center; font-size:.85rem; color:var(--dim); margin-top:8px; }
       .mascot-row{ display:flex; align-items:center; gap:12px; margin-top:16px; }
